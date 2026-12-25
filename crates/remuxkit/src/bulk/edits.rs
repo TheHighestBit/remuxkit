@@ -203,6 +203,22 @@ pub struct Reach {
     pub by_order: bool,
 }
 
+impl Reach {
+    /// Of `tracks`, every one of `kind` that an edit is for, where those of
+    /// a file stand together
+    pub fn every(kind: TrackKind, tracks: Vec<(FileId, TrackRef)>) -> Reach {
+        let of_files = tracks.chunk_by(|(file, _), (next, _)| file == next);
+        let of_files = of_files.map(|of| (of[0].0, of.iter().map(|(_, track)| *track).collect()));
+
+        Reach {
+            about: format!("every {kind} track"),
+            by_order: false,
+            tracks: of_files.collect(),
+            unclear: Vec::new(),
+        }
+    }
+}
+
 /// The files of `selected` that edits reach, as the table compares them
 pub fn compared<'a>(files: &'a Files, selected: &[FileId]) -> Vec<(FileId, &'a Session)> {
     let read = selected.iter().filter_map(|&id| {
@@ -265,10 +281,12 @@ pub fn names_differ(files: &Files, selected: &[FileId], key: &RowKey) -> bool {
     Common::of(names) == Some(Common::Mixed)
 }
 
-/// Every track of `kind` in `selected` that is not left out. No file is unclear, since the edit
-/// is of all its tracks. A derived track goes with the track it is made from
+/// Every track of `kind` in `selected` that is not left out. No file is
+/// unclear, since the edit is of all its tracks. A derived track goes with
+/// the track it is made from
 pub fn class_reach(files: &Files, selected: &[FileId], kind: TrackKind) -> Reach {
-    let tracks = |session: &Session| -> Vec<TrackRef> {
+    let tracks = compared(files, selected).into_iter();
+    let tracks = tracks.flat_map(|(file, session)| {
         let edits = session.edits();
         let all = edits.spec.tracks.iter().chain(&edits.parked);
         let of_kind = all.filter(|track| {
@@ -276,18 +294,10 @@ pub fn class_reach(files: &Files, selected: &[FileId], kind: TrackKind) -> Reach
             track.kind == kind && !track.track_ref().is_derived() && !passed_by
         });
 
-        of_kind.map(|track| track.track_ref()).collect()
-    };
+        of_kind.map(move |track| (file, track.track_ref()))
+    });
 
-    Reach {
-        about: format!("every {kind} track"),
-        by_order: false,
-        tracks: (compared(files, selected).into_iter())
-            .map(|(file, session)| (file, tracks(session)))
-            .filter(|(_, tracks)| !tracks.is_empty())
-            .collect(),
-        unclear: Vec::new(),
-    }
+    Reach::every(kind, tracks.collect())
 }
 
 /// Makes `edit` on the tracks of `reach`, and leaves a question in each file

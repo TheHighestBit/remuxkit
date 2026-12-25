@@ -46,7 +46,8 @@ pub use encode_on::{EncodeOnFacts, EncodeOnPick};
 use encode_on::{encode_on_picker, picked_device};
 pub(crate) use many::standing_of_all;
 pub use many::{
-    ManyTrack, Typed, extracts_metadata, processing_of_many, takes_dolby_vision_edit, takes_encode,
+    ManyTrack, Subject, Typed, extracts_metadata, processing_of_many, takes_dolby_vision_edit,
+    takes_encode,
 };
 pub use sync::Drafts as SyncDrafts;
 #[cfg(test)]
@@ -920,18 +921,7 @@ pub fn processing<'a>(
             )
         }
     };
-    let heading = row![
-        back(focus),
-        dot(),
-        mono(subject)
-            .size(theme::text::SMALL)
-            .style(theme::text::color(|t| t.accent)),
-        label(name).style(theme::text::class(kind)),
-        dot(),
-        label("PROCESSING".to_owned()).style(theme::text::dim),
-    ]
-    .spacing(6)
-    .align_y(Center);
+    let heading = heading(Some(subject), name, kind, focus);
 
     let offers_encode = (offered.iter()).any(|offer| matches!(offer, Offer::VideoEncode { .. }));
     let inputs = SectionInputs {
@@ -949,14 +939,10 @@ pub fn processing<'a>(
         saved_sets,
         focus,
     };
-    let mut sections: Vec<Element<'_, Message>> = offered
-        .into_iter()
-        .filter_map(|offer| widget(inputs, offer))
-        .flat_map(|widget| [widget, hairline(|t| t.border)])
-        .collect();
-    sections.pop();
+    let sections = offered.into_iter();
+    let sections = sections.filter_map(|offer| widget(inputs, offer));
 
-    let mut body = column![heading, panel(column(sections))].spacing(12);
+    let mut body = column![heading, sections_panel(sections)].spacing(12);
     if kind == Some(TrackKind::Video) {
         let mut pickers = column![decode_on_picker(focus, FocusArea::Right, decode_on)].spacing(8);
         // a class pane has no track to encode. A bare HEVC stream is
@@ -973,6 +959,41 @@ pub fn processing<'a>(
     }
 
     body.into()
+}
+
+/// `‹ Back · #0 VIDEO · PROCESSING`, where `subject` is the `#0`, and `name`
+/// that of the class `kind`
+fn heading<'a>(
+    subject: Option<String>,
+    name: String,
+    kind: Option<TrackKind>,
+    focus: &Focus,
+) -> Element<'a, Message> {
+    let subject = subject.map(|subject| {
+        mono(subject)
+            .size(theme::text::SMALL)
+            .style(theme::text::color(|t| t.accent))
+    });
+
+    row![back(focus), dot()]
+        .push(subject)
+        .push(label(name).style(theme::text::class(kind)))
+        .push(dot())
+        .push(label("PROCESSING".to_owned()).style(theme::text::dim))
+        .spacing(6)
+        .align_y(Center)
+        .into()
+}
+
+/// The frame of `sections`, with a hairline between them
+fn sections_panel<'a>(
+    sections: impl Iterator<Item = Element<'a, Message>>,
+) -> Element<'a, Message> {
+    let lines = sections.flat_map(|section| [section, hairline(|t| t.border)]);
+    let mut lines: Vec<Element<'a, Message>> = lines.collect();
+    lines.pop();
+
+    panel(column(lines))
 }
 
 /// A frame of the pane. It holds the sections, or the `Decode on` and

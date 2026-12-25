@@ -10,9 +10,8 @@ use remuxkit_core::spec::{
     DvTarget, Intents, PeakSource, RpuSource, TrackSelection, output_codec, written_stream_targets,
 };
 
-use super::presses::video_processing;
+use super::Message;
 use super::table::sessions;
-use super::{Message, video};
 use crate::files::{Edits, FileEntry, Session};
 use crate::focus::{Area, Focus};
 use crate::jobs::plural;
@@ -129,11 +128,10 @@ fn shown_goal(files: &[&FileEntry]) -> Option<GoalPick> {
 }
 
 /// VIDEO's heading, with the control of the Dolby Vision goal, and the gear
-/// of every video track where one of them can be encoded. `in_pane` says
-/// that the gear's pane is open
+/// of every kept video track
 pub fn video_heading<'a>(
     files: &[&'a FileEntry],
-    in_pane: bool,
+    gear: Option<Element<'a, Message>>,
     focus: &Focus,
 ) -> Element<'a, Message> {
     let title = text("VIDEO")
@@ -160,22 +158,8 @@ pub fn video_heading<'a>(
     let label = text("Dolby Vision")
         .size(theme::text::SMALL)
         .style(theme::text::soft);
-    let read: Vec<&Session> = sessions(files).map(|(_, session)| session).collect();
-    let gear = video_processing(&read).map(|press| {
-        let encoded = read.iter().all(|session| {
-            let spec = &session.edits().spec;
-            let mut tracks = video::encodable_in(session.edits(), session.context());
-
-            tracks.all(|track| {
-                let intents = spec.transform(track);
-                intents.and_then(Intents::video_encode).is_some()
-            })
-        });
-        let gear = widgets::glyph_square(theme::icon::SETTINGS)
-            .on_press(press)
-            .style(theme::button::gear(in_pane, encoded));
-
-        container(widgets::hinted(gear, "Processing"))
+    let gear = gear.map(|gear| {
+        container(gear)
             .padding(padding::right(GEAR_FROM_END))
             .into()
     });

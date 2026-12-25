@@ -48,7 +48,7 @@ pub use processing::Scope;
 pub(crate) use processing::encode_on_label;
 pub use processing::{
     AudioEdit, BACK, CheckFacts, DecodeOnFacts, EncodeOnFacts, EncodeOnPick, HdrFilePurpose,
-    Luminance, ManyTrack, PickFacts, Side, SyncDrafts, SyncField, Typed, VideoEdit,
+    Luminance, ManyTrack, PickFacts, Side, Subject, SyncDrafts, SyncField, Typed, VideoEdit,
     decode_on_picker, extracts_metadata, peak_hint, processing, processing_of_many,
     takes_dolby_vision_edit, takes_encode, target_hint,
 };
@@ -76,7 +76,8 @@ pub mod table {
         STRIP_PADDING, Widest, format_cell, size_cell, track_row,
     };
     pub use super::tracks::{
-        all_or_none, column_labels, extract_pair, group_row, kept_count, section_heading,
+        all_or_none, column_labels, extract_pair, gear_of_all, group_row, kept_count,
+        section_heading,
     };
 }
 

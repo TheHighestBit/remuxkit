@@ -38,7 +38,7 @@ use crate::files::{FileEntry, FileId, Files, Probe};
 use crate::focus::Focus;
 use crate::theme::{self, Element};
 use crate::widgets;
-use crate::workbench::{self, DecodeOnFacts, SyncDrafts};
+use crate::workbench::{self, DecodeOnFacts};
 use fields::Fields;
 use in_place::InPlace;
 use keys::Cursor;
@@ -58,7 +58,7 @@ pub use keys::{BulkKey, CURSOR, bulk_key};
 #[cfg(test)]
 pub use opened::file_stop;
 pub use order::{OrderAnswer, answer_stop};
-pub use pane::{line_of_videos, view as pane};
+pub use pane::{Scope, line_of_videos, view as pane};
 pub use questions::in_file as questions_of;
 pub use reset::{leave_out, put_back};
 #[cfg(test)]
@@ -66,7 +66,6 @@ pub use review::{Group, place_all};
 pub use review::{changing, clashes_in_queue, view as review};
 pub use table::reached;
 pub use undo::{Before, TypedIn};
-pub use video::share_line;
 
 /// What the panes of the selected files send
 #[derive(Debug, Clone)]
@@ -105,10 +104,8 @@ pub enum Message {
     /// What was picked in a dialog for these files, which were selected when
     /// it opened. `None` when it was closed without a pick
     Picked(Vec<FileId>, Option<FileEdit>),
-    /// Open the pane of the row that has these tracks
-    Processing(Vec<(FileId, TrackRef)>),
-    /// Open the pane of every kept video track
-    VideoProcessing,
+    /// Open the pane of these tracks
+    Processing(Scope),
     /// From a control of the open pane
     Pane(workbench::Message),
     /// Choose which languages of this kind of track go, or stop choosing
@@ -177,7 +174,6 @@ impl Message {
             | Message::ChooseFolder
             | Message::ChooseAttachment
             | Message::Processing(_)
-            | Message::VideoProcessing
             | Message::Languages(_)
             | Message::ToggleLanguage(_)
             | Message::NameTyped(..)
@@ -211,6 +207,9 @@ pub struct State {
     cursor: Cursor,
     fields: Fields,
     pane: Option<Pane>,
+    /// What the pane edited that the page of every parameter took the place
+    /// of
+    behind: Option<Scope>,
     /// The languages being chosen from
     filter: Option<Filter>,
     pub undo: Undo,
@@ -271,54 +270,6 @@ impl State {
         if open {
             self.open.push(track);
         }
-    }
-
-    /// Opens the pane of the row that has `tracks`
-    pub fn open_pane(&mut self, tracks: Vec<(FileId, TrackRef)>) {
-        self.undo.end_typing();
-        self.pane = Some(Pane::Row(tracks, SyncDrafts::default()));
-    }
-
-    /// Opens the pane of every kept video track
-    pub fn open_video_pane(&mut self) {
-        self.undo.end_typing();
-        self.pane = Some(Pane::Video(None));
-    }
-
-    /// Closes the open pane
-    pub fn close_pane(&mut self) {
-        self.pane = None;
-    }
-
-    /// The first video track that shares its line of parameters with those
-    /// of the other files. `None` unless they all have one line
-    pub fn sharer_of_line(&self, files: &Files) -> Option<(FileId, TrackRef)> {
-        let selected = self.files(files);
-        let shares = video::shares_a_line(files, &selected);
-
-        (video::encodable(files, &selected).into_iter().next()).filter(|_| shares)
-    }
-
-    /// Has the line of parameters in the open pane follow the edits
-    pub fn follow_line(&mut self, files: &Files) {
-        let selected = self.files(files);
-        if let Some(Pane::Video(line)) = &mut self.pane {
-            *line = video::line_of(line.take(), files, &selected);
-        }
-    }
-
-    /// Whether a pane stands over the review
-    pub fn has_pane(&self) -> bool {
-        self.pane.is_some()
-    }
-
-    /// The tracks of the row that the open pane edits, and none for the pane
-    /// of every video track. `None` without an open pane
-    pub fn in_pane(&self) -> Option<Vec<(FileId, TrackRef)>> {
-        self.pane.as_ref().map(|pane| match pane {
-            Pane::Row(tracks, _) => tracks.clone(),
-            Pane::Video(_) => Vec::new(),
-        })
     }
 
     /// Starts to choose which languages of `kind` go, or stops

@@ -512,15 +512,23 @@ pub fn group_row<'a, M: 'a>(
 fn class_gear<'a>(kind: TrackKind, spec: &RemuxSpec, state: &State) -> Element<'a, Message> {
     let scope = Scope::Class(kind);
     let transformed = (scope.tracks(spec).iter()).all(|&track| spec.transform(track).is_some());
-    widgets::hinted(
-        widgets::glyph_square(theme::icon::SETTINGS)
-            .on_press(Message::Processing(Some(scope)))
-            .style(theme::button::gear(
-                state.processing() == Some(scope),
-                transformed,
-            )),
-        format!("Processing for every kept {kind} track"),
-    )
+    let open = state.processing() == Some(scope);
+
+    gear_of_all(kind, Message::Processing(Some(scope)), open, transformed)
+}
+
+/// The gear of every kept track of `kind`. `open` says that its pane is
+pub fn gear_of_all<'a, M: Clone + 'a>(
+    kind: TrackKind,
+    message: M,
+    open: bool,
+    transformed: bool,
+) -> Element<'a, M> {
+    let gear = widgets::glyph_square(theme::icon::SETTINGS)
+        .on_press(message)
+        .style(theme::button::gear(open, transformed));
+
+    widgets::hinted(gear, format!("Processing for every kept {kind} track"))
 }
 
 /// A section header's `+`

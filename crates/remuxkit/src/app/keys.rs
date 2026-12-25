@@ -32,8 +32,8 @@ use crate::workbench::{self, TableKey, table_key};
 pub(super) enum InProcessing {
     /// This of the open file
     One(workbench::Scope),
-    /// These tracks of the selected files. None for every video track
-    Many(Vec<(FileId, TrackRef)>),
+    /// This of the selected files
+    Many(bulk::Scope),
 }
 
 /// A key that acts from anywhere in the window
@@ -696,7 +696,7 @@ impl App {
     /// What PROCESSING edits. `None` while it is closed
     pub(super) fn in_processing(&self) -> Option<InProcessing> {
         match self.shown {
-            Shown::Selection => self.bulk.in_pane().map(InProcessing::Many),
+            Shown::Selection => self.bulk.in_pane().cloned().map(InProcessing::Many),
             _ => self.workbench.processing().map(InProcessing::One),
         }
     }

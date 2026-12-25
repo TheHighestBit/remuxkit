@@ -8,7 +8,7 @@ use remuxkit_core::bulk::DvGoal;
 use remuxkit_core::encoder_parameters::{SavedSet, read_line, table_of};
 use remuxkit_core::error::Error;
 use remuxkit_core::ops::{ParameterTrial, TriedTrack};
-use remuxkit_core::probe::{BitstreamInfo, HdrFormat, Track};
+use remuxkit_core::probe::{BitstreamInfo, HdrFormat, Track, TrackKind};
 use remuxkit_core::spec::{
     ActiveArea, DolbyVision, EncoderSettings, ExtractRef, FelUse, Hdr10Plus, Intents, PictureCrop,
     RemuxSpec, ScaleToFit, TrackRef, VideoCodec, VideoEncode, VideoEncoder,
@@ -28,7 +28,10 @@ fn in_pane(app: &mut App, message: workbench::Message) {
 
 /// Does `edit` in the pane of the video tracks
 fn edit_videos(app: &mut App, edit: VideoEdit) {
-    send(app, bulk::Message::VideoProcessing);
+    send(
+        app,
+        bulk::Message::Processing(bulk::Scope::every(TrackKind::Video)),
+    );
     let any = TrackRef::input(0);
     in_pane(app, workbench::Message::VideoEdit(any, edit));
 }
@@ -218,7 +221,10 @@ fn a_line_that_is_typed_is_the_line_of_every_file() {
     let other = workbench::Message::TakeSet(any, set("--crf 30"));
     alone(&mut app, ids[1], [pane, other]);
     assert_eq!(line(&app, ids[1]).1.as_deref(), Some("30"));
-    send(&mut app, bulk::Message::VideoProcessing);
+    send(
+        &mut app,
+        bulk::Message::Processing(bulk::Scope::every(TrackKind::Video)),
+    );
     assert_eq!(
         line(&app, ids[0]).1.as_deref(),
         Some("17"),
@@ -306,7 +312,10 @@ fn a_file_with_a_line_of_its_own_tries_it_itself() {
 }
 
 fn type_line_in_all(app: &mut App, text: &str) {
-    send(app, bulk::Message::VideoProcessing);
+    send(
+        app,
+        bulk::Message::Processing(bulk::Scope::every(TrackKind::Video)),
+    );
     type_line(app, text);
 }
 
@@ -697,7 +706,10 @@ fn the_metadata_is_extracted_where_the_output_has_it() {
         ids.iter().map(paths).collect()
     };
     let press = |app: &mut App| {
-        send(app, bulk::Message::VideoProcessing);
+        send(
+            app,
+            bulk::Message::Processing(bulk::Scope::every(TrackKind::Video)),
+        );
         in_pane(app, workbench::Message::ExtractRpu(TrackRef::input(0)));
     };
 
@@ -718,7 +730,10 @@ fn the_metadata_is_extracted_where_the_output_has_it() {
 fn hdr10plus_that_is_measured_is_extracted_too() {
     let (mut app, ids) = season(&[vec![with_hdr10plus()], vec![measurable()], vec![video(0)]]);
     let press = |app: &mut App| {
-        send(app, bulk::Message::VideoProcessing);
+        send(
+            app,
+            bulk::Message::Processing(bulk::Scope::every(TrackKind::Video)),
+        );
         let any = TrackRef::input(0);
         in_pane(app, workbench::Message::ExtractHdr10Plus(any));
     };
@@ -800,9 +815,55 @@ fn the_page_of_every_parameter_edits_the_line_of_every_file() {
     let pane = workbench::Message::Processing(Some(track.into()));
     let other = workbench::Message::TakeSet(track, set("--crf 30"));
     alone(&mut app, ids[2], [pane, other]);
-    send(&mut app, bulk::Message::VideoProcessing);
+    send(
+        &mut app,
+        bulk::Message::Processing(bulk::Scope::every(TrackKind::Video)),
+    );
     open(&mut app);
     assert!(app.page.is_none());
+}
+
+#[test]
+fn the_pane_of_a_row_edits_the_videos_of_that_row_alone() {
+    use crate::parameter_editor::Message as InPage;
+
+    let film = || vec![picture(0, 3840, 2160), picture(1, 640, 480)];
+    let (mut app, ids) = season(&[film(), film()]);
+    let small = bulk::Scope {
+        kind: TrackKind::Video,
+        row: Some(vec![(ids[0], TrackRef::input(1))]),
+    };
+    send(&mut app, bulk::Message::Processing(small.clone()));
+    let any = TrackRef::input(0);
+    for edit in [VideoEdit::Encode(true), VideoEdit::Expert(true, None)] {
+        in_pane(&mut app, workbench::Message::VideoEdit(any, edit));
+    }
+    type_line(&mut app, "--crf 20");
+    let crf = |app: &App| {
+        [(0, 0), (0, 1), (1, 0), (1, 1)].map(|(at, track)| {
+            match encode(app, ids[at], track)?.settings {
+                EncoderSettings::Expert { parameters, .. } => {
+                    parameters.value_of("crf").map(str::to_owned)
+                }
+                EncoderSettings::Simple { .. } => None,
+            }
+        })
+    };
+    let of_row = |value: &str| {
+        let value = Some(value.to_owned());
+
+        [None, value.clone(), None, value]
+    };
+    assert_eq!(crf(&app), of_row("20"));
+
+    // the page of every parameter is of the same tracks, and goes back
+    in_pane(&mut app, workbench::Message::OpenParameterEditor(any));
+    assert!(app.page.is_some());
+    for message in [InPage::Typed("crf", "19".to_owned()), InPage::Close] {
+        let _ = app.update(Message::ParameterEditor(message));
+    }
+    assert_eq!(crf(&app), of_row("19"));
+    assert_eq!(app.bulk.in_pane(), Some(&small));
 }
 
 #[test]

@@ -239,12 +239,8 @@ impl App {
                     None => Task::none(),
                 }
             }
-            bulk::Message::Processing(tracks) => {
-                self.bulk.open_pane(tracks);
-                Task::none()
-            }
-            bulk::Message::VideoProcessing => {
-                self.bulk.open_video_pane();
+            bulk::Message::Processing(scope) => {
+                self.bulk.open_pane(scope);
                 Task::none()
             }
             bulk::Message::Pane(message @ workbench::Message::PickDecodeOn(_)) => {

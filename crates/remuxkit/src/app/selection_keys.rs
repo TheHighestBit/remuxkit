@@ -31,10 +31,7 @@ impl App {
         let Some(message) = self.bulk.message_of(&self.files, key) else {
             return Task::none();
         };
-        let opens_pane = matches!(
-            message,
-            bulk::Message::Processing(_) | bulk::Message::VideoProcessing
-        );
+        let opens_pane = matches!(message, bulk::Message::Processing(_));
         let task = self.handle(Message::Bulk(message));
         // a row that the edit took away leaves the cursor on the next one
         self.bulk.move_cursor(&self.files, None);

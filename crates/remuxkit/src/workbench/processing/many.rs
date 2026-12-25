@@ -1,8 +1,8 @@
 //! The pane of the tracks that many files have
 
-use iced::Center;
-use iced::widget::{Id, column, row};
+use iced::widget::{Id, column};
 use remuxkit_core::bulk::takes_rpu_edits;
+use remuxkit_core::encoder_parameters::SavedSets;
 use remuxkit_core::ops::probe_as_the_job_reads;
 use remuxkit_core::plan::PlanContext;
 use remuxkit_core::probe::{AudioTrack, TrackKind, VideoTrack};
@@ -13,10 +13,10 @@ use remuxkit_core::spec::{
 
 use super::dolby_vision::{self, ShownRpus};
 use super::{
-    LineField, PickFacts, Scope, ShownLine, SyncDrafts, VideoEdit, alike, back, class_name,
-    decode_on_picker, dot, encode, encode_on_picker, fel_default_of, hdr10plus,
-    hdr10plus_measurable, hdr10plus_present, header_line, label, panel, picked_device, section,
-    shown_rpus, sync, video_encode,
+    EncodeOnFacts, LineField, PickFacts, Scope, ShownLine, SyncDrafts, VideoEdit, alike,
+    class_name, decode_on_picker, encode, encode_on_picker, fel_default_of, hdr10plus,
+    hdr10plus_measurable, hdr10plus_present, header_line, panel, picked_device, section,
+    sections_panel, shown_rpus, sync, video_encode,
 };
 use crate::files::{CropDetection, Edits, LineStanding, LineTrial};
 use crate::focus::{Area as FocusArea, Focus};
@@ -262,69 +262,112 @@ pub struct Typed<'a> {
     pub sync: Option<&'a SyncDrafts>,
 }
 
-/// `‹ Back · AUDIO · PROCESSING`, `about` under it, and the transforms that
-/// each of `tracks`, tracks of `kind`, is offered. A message names the first
-/// of the tracks, and is about them all. The pane of video tracks ends with
-/// what every job decodes on and encodes on
+/// The tracks that the pane of many files is about
+pub struct Subject<'a> {
+    pub kind: TrackKind,
+    /// It is of every kept track of the kind, and not of a row
+    pub every: bool,
+    /// The lines under the heading, which say more of them
+    pub about: Element<'a, Message>,
+}
+
+/// `‹ Back · AUDIO · PROCESSING`, or `‹ Back · all AUDIO · PROCESSING`, and
+/// under it the transforms that `tracks` are offered. A message names the
+/// first of the tracks, and is about them all. The pane of video tracks ends
+/// with what every job decodes on and encodes on
 pub fn processing_of_many<'a>(
-    kind: TrackKind,
-    about: Element<'a, Message>,
+    subject: Subject<'a>,
     tracks: &[ManyTrack<'_>],
     typed: Typed<'a>,
     picks: PickFacts<'_>,
     focus: &Focus,
 ) -> Element<'a, Message> {
-    let heading = row![
-        back(focus),
-        dot(),
-        label(class_name(kind).to_owned()).style(theme::text::class(Some(kind))),
-        dot(),
-        label("PROCESSING".to_owned()).style(theme::text::dim),
-    ]
-    .spacing(6)
-    .align_y(Center);
+    let Subject { kind, every, about } = subject;
+    let all = every.then(|| "all".to_owned());
+    let heading = super::heading(all, class_name(kind).to_owned(), Some(kind), focus);
 
-    let audio: Option<Vec<encode::Encoded<'_>>> = (tracks.iter())
-        .map(|of| Some((of.audio()?, of.intents().and_then(Intents::audio_encode))))
-        .collect();
-    let encode = audio
-        .zip(tracks.first())
-        .map(|(audio, first)| encode::view(first.track, &audio, focus));
-    let sync = typed.sync.zip(tracks.first()).map(|(drafts, first)| {
-        let syncs: Vec<Option<TrackSync>> = (tracks.iter())
-            .map(|of| of.intents().and_then(Intents::sync))
-            .collect();
+    let (sections, pickers) = match kind {
+        TrackKind::Video => video_sections(tracks, typed.line, picks, focus),
+        TrackKind::Audio | TrackKind::Subtitle => {
+            // an encode depends on what each track is, so all of them share
+            // the sync alone
+            let encode = (!every).then(|| encode_section(tracks, focus)).flatten();
+            let sync = typed.sync.zip(tracks.first()).map(|(drafts, first)| {
+                let syncs = tracks.iter();
+                let syncs = syncs.map(|of| of.intents().and_then(Intents::sync));
+                let syncs: Vec<Option<TrackSync>> = syncs.collect();
 
-        sync::view(Scope::Track(first.track), kind, &syncs, drafts, focus)
-    });
+                sync::view(Scope::Track(first.track), kind, &syncs, drafts, focus)
+            });
 
-    column![heading, about]
-        .extend(encode.map(panel))
-        .extend(sync.map(panel))
-        .extend(video_sections(tracks, typed.line, picks, focus))
+            (encode.into_iter().chain(sync).collect(), None)
+        }
+    };
+
+    column![heading, about, sections_panel(sections.into_iter())]
+        .extend(pickers)
         .spacing(12)
         .into()
 }
 
-/// The encode of `tracks`, and what every job decodes on and encodes on.
-/// Empty unless they are video tracks
+/// The encode of `tracks`. `None` unless they are audio tracks
+fn encode_section<'a>(tracks: &[ManyTrack<'_>], focus: &Focus) -> Option<Element<'a, Message>> {
+    let audio: Option<Vec<encode::Encoded<'_>>> = (tracks.iter())
+        .map(|of| Some((of.audio()?, of.intents().and_then(Intents::audio_encode))))
+        .collect();
+
+    Some(encode::view(tracks.first()?.track, &audio?, focus))
+}
+
+/// The sections of `tracks`, which are video tracks, and what every job
+/// decodes on and encodes on
 fn video_sections<'a>(
     tracks: &[ManyTrack<'_>],
     line: Option<&'a LineField>,
     picks: PickFacts<'_>,
     focus: &Focus,
-) -> Vec<Element<'a, Message>> {
+) -> (Vec<Element<'a, Message>>, Option<Element<'a, Message>>) {
     let PickFacts {
         decode_on,
         encode_on,
         saved_sets,
     } = picks;
+    let encodable = tracks.iter();
+    let encodable = encodable.filter(|of| takes_encode(of.track, of.context));
+    let encodable: Vec<ManyTrack<'_>> = encodable.cloned().collect();
+    let encode = video_encode_section(&encodable, line, encode_on, saved_sets, focus);
+
+    let encodes: Vec<Option<VideoEncode>> = (encodable.iter())
+        .map(|of| of.intents().and_then(Intents::video_encode))
+        .collect();
+    let encodes: Vec<Option<&VideoEncode>> = encodes.iter().map(Option::as_ref).collect();
+    let encode_on = encodable
+        .first()
+        .map(|first| encode_on_picker(focus, first.track, &encodes, encode_on));
+    let pickers = column![decode_on_picker(focus, FocusArea::Right, decode_on)]
+        .push(encode_on)
+        .spacing(8);
+
+    let sections = (encode.into_iter())
+        .chain(dolby_vision_section(tracks, focus))
+        .chain(hdr10plus_section(tracks, focus));
+
+    (sections.collect(), Some(panel(section(pickers, true))))
+}
+
+/// The encode of `tracks`, video tracks that take one. `None` without any
+fn video_encode_section<'a>(
+    tracks: &[ManyTrack<'_>],
+    line: Option<&'a LineField>,
+    encode_on: EncodeOnFacts<'_>,
+    saved_sets: &SavedSets,
+    focus: &Focus,
+) -> Option<Element<'a, Message>> {
+    let first = tracks.first()?.track;
     let encoded: Option<Vec<video_encode::Encoded<'_>>> = (tracks.iter())
         .map(|of| Some((of.video()?, of.intents().and_then(Intents::video_encode))))
         .collect();
-    let Some((encoded, first)) = encoded.zip(tracks.first()) else {
-        return Vec::new();
-    };
+    let encoded = encoded?;
 
     let encodes: Vec<_> = encoded.iter().map(|(_, encode)| encode.as_ref()).collect();
     let encoder = alike(encodes.iter().map(|encode| Some(encode.as_ref()?.encoder)));
@@ -350,22 +393,12 @@ fn video_sections<'a>(
     });
     let pictures: Option<Vec<_>> = pictures.collect();
     let crop = pictures.map_or_else(Vec::new, |pictures| {
-        video_encode::crop_controls(first.track, &pictures, focus)
+        video_encode::crop_controls(first, &pictures, focus)
     });
-    let encode = video_encode::view(first.track, &encoded, device, crop, expert, focus);
-    let pickers = column![
-        decode_on_picker(focus, FocusArea::Right, decode_on),
-        encode_on_picker(focus, first.track, &encodes, encode_on),
-    ]
-    .spacing(8);
 
-    let dolby_vision = dolby_vision_section(tracks, focus).map(panel);
-
-    std::iter::once(panel(encode))
-        .chain(dolby_vision)
-        .chain(hdr10plus_section(tracks, focus).map(panel))
-        .chain([panel(section(pickers, true))])
-        .collect()
+    Some(video_encode::view(
+        first, &encoded, device, crop, expert, focus,
+    ))
 }
 
 /// How the line in `field` stands with the files that have it. A refusal in

@@ -1,13 +1,14 @@
-//! The pane that edits a row's tracks in every file, in the place of the
-//! review
+//! The pane that edits the tracks of a row in every file, or every track of
+//! a kind, in the place of the review
 
 use iced::widget::text::Wrapping;
 use iced::widget::{column, text};
 use remuxkit_core::bulk::{Row, RowKey, rows};
+use remuxkit_core::encoder_parameters::SavedSet;
 use remuxkit_core::probe::TrackKind;
 use remuxkit_core::spec::TrackRef;
 
-use super::edits::{RowEdit, bulk_files, compared, row_reach};
+use super::edits::{self, Reach, RowEdit, bulk_files, compared, row_reach};
 use super::sync::SyncEdit;
 use super::{Message, State, video};
 use crate::files::{FileId, Files, LineStanding, Probe, Session};
@@ -16,36 +17,29 @@ use crate::jobs::{dim_line, plural};
 use crate::theme::{self, Element};
 use crate::widgets::{Tone, strip};
 use crate::workbench::{
-    self, EncodeStart, LineField, ManyTrack, PickFacts, SyncDrafts, Typed, copy_like,
+    self, EncodeStart, LineField, ManyTrack, PickFacts, Subject, SyncDrafts, Typed, copy_like,
     processing_of_many, standing_of_all,
 };
 
-/// The pane that is open
-#[derive(Debug)]
-pub enum Pane {
-    /// Of a row, held by the tracks that it had. The key of a copy's row
-    /// changes with its encode. With them comes what is typed of their sync
-    Row(Vec<(FileId, TrackRef)>, SyncDrafts),
-    /// Of every kept video track. Their encodes share the line of parameters
-    /// in the field, while they are in expert mode
-    Video(Option<LineField>),
+/// What an open pane edits
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scope {
+    pub kind: TrackKind,
+    /// The tracks that its row had, since the key of a copy's row changes
+    /// with its encode. `None` for every kept track of the kind
+    pub row: Option<Vec<(FileId, TrackRef)>>,
 }
 
-impl Pane {
-    /// Whether it edits the row that has `tracks`
-    pub fn edits(&self, mut tracks: impl Iterator<Item = (FileId, TrackRef)>) -> bool {
-        match self {
-            Pane::Row(of, _) => tracks.any(|track| of.contains(&track)),
-            Pane::Video(_) => false,
-        }
+impl Scope {
+    /// Every kept track of `kind`
+    pub fn every(kind: TrackKind) -> Scope {
+        Scope { kind, row: None }
     }
 
-    /// The row that it edits. `read` are the files that the table compares.
-    /// `None` once a job holds every file that has the row
+    /// The row among `read`, the files that the table compares. `None` once
+    /// a job holds every file that has it
     fn row(&self, read: &[(FileId, &Session)]) -> Option<Row> {
-        let Pane::Row(tracks, _) = self else {
-            return None;
-        };
+        let tracks = self.row.as_ref()?;
         let rows = rows(&bulk_files(read)).into_iter();
         let mut rows: Vec<Row> = rows.collect();
         let at = tracks.iter().find_map(|(file, track)| {
@@ -55,15 +49,138 @@ impl Pane {
 
         Some(rows.swap_remove(at))
     }
+
+    /// The tracks that an edit reaches. `row` is the one of the scope. A
+    /// track of a row is reached while it is excluded too
+    fn tracks(&self, row: Option<&Row>, read: &[(FileId, &Session)]) -> Vec<(FileId, TrackRef)> {
+        let of_row = row.into_iter().flat_map(|row| {
+            let members = row.members.iter();
+            members.map(|(place, track)| (read[*place], *track))
+        });
+        let every = read.iter().filter(|_| self.row.is_none());
+        let every = every.flat_map(|(file, session)| {
+            let kept = session.edits().spec.tracks.iter();
+            let kept = kept.filter(|track| track.kind == self.kind);
+
+            kept.map(move |track| ((*file, *session), track.track_ref()))
+        });
+
+        (of_row.chain(every))
+            .filter(|((_, session), track)| !session.edits().left_out.contains(track))
+            .map(|((file, _), track)| (file, track))
+            .collect()
+    }
+}
+
+/// The pane that is open
+#[derive(Debug)]
+pub struct Pane {
+    scope: Scope,
+    /// What is typed of the sync of its tracks
+    drafts: SyncDrafts,
+    /// The field of the line of parameters that the encodes of its video
+    /// tracks share, while they are in expert mode
+    line: Option<LineField>,
+}
+
+impl Pane {
+    fn new(scope: Scope) -> Pane {
+        Pane {
+            scope,
+            drafts: SyncDrafts::default(),
+            line: None,
+        }
+    }
+
+    /// Whether it edits the row that has `tracks`
+    pub fn edits(&self, mut tracks: impl Iterator<Item = (FileId, TrackRef)>) -> bool {
+        let row = self.scope.row.as_ref();
+
+        row.is_some_and(|row| tracks.any(|track| row.contains(&track)))
+    }
+
+    /// Whether it edits every kept track of `kind`
+    pub fn edits_every(&self, kind: TrackKind) -> bool {
+        self.scope == Scope::every(kind)
+    }
 }
 
 impl State {
+    /// Opens the pane of `scope`
+    pub fn open_pane(&mut self, scope: Scope) {
+        self.undo.end_typing();
+        self.behind = None;
+        self.pane = Some(Pane::new(scope));
+    }
+
+    /// Closes the open pane, and holds what it edits for the page of every
+    /// parameter that takes its place
+    pub fn leave_pane(&mut self) {
+        self.behind = self.pane.take().map(|pane| pane.scope);
+    }
+
+    /// Opens the pane that the page took the place of
+    pub fn reopen_pane(&mut self) {
+        if let Some(scope) = self.behind.take() {
+            self.open_pane(scope);
+        }
+    }
+
+    /// Whether a pane stands over the review
+    pub fn has_pane(&self) -> bool {
+        self.pane.is_some()
+    }
+
+    /// What the open pane edits
+    pub fn in_pane(&self) -> Option<&Scope> {
+        self.pane.as_ref().map(|pane| &pane.scope)
+    }
+
     /// The key of the row that the open pane edits
     pub fn row_in_pane(&self, files: &Files) -> Option<RowKey> {
-        let pane = self.pane.as_ref()?;
-        let row = pane.row(&compared(files, &self.files(files)))?;
+        let row = (self.in_pane()?).row(&compared(files, &self.files(files)))?;
 
         Some(row.key)
+    }
+
+    /// The tracks that the open pane edits, or the page in its place
+    fn tracks_in_pane(&self, files: &Files) -> Vec<(FileId, TrackRef)> {
+        let Some(scope) = self.in_pane().or(self.behind.as_ref()) else {
+            return Vec::new();
+        };
+        let selected = self.files(files);
+        let read = compared(files, &selected);
+
+        scope.tracks(scope.row(&read).as_ref(), &read)
+    }
+
+    /// The first video track of the open pane, or of the page in its place,
+    /// that shares its line of parameters with the others there. `None`
+    /// unless they all have one line
+    pub fn sharer_of_line(&self, files: &Files) -> Option<(FileId, TrackRef)> {
+        let tracks = video::encodable(files, self.tracks_in_pane(files));
+        let line = video::line_of(None, files, &tracks);
+
+        (tracks.into_iter().next()).filter(|_| line.is_some_and(|line| !line.differs()))
+    }
+
+    /// Makes `text` the line of parameters of the video tracks that share
+    /// one. `set` is the saved set that it is
+    pub fn share_line(&self, files: &mut Files, text: &str, set: Option<&SavedSet>) {
+        let tracks = self.tracks_in_pane(files);
+        video::share_line(files, &tracks, text, set);
+    }
+
+    /// Has the line of parameters in the open pane follow the edits
+    pub fn follow_line(&mut self, files: &Files) {
+        let is_of_video = |scope: &Scope| scope.kind == TrackKind::Video;
+        if !self.in_pane().is_some_and(is_of_video) {
+            return;
+        }
+        let tracks = video::encodable(files, self.tracks_in_pane(files));
+        if let Some(pane) = &mut self.pane {
+            pane.line = video::line_of(pane.line.take(), files, &tracks);
+        }
     }
 
     /// Does what a control of the open pane says to its tracks. An encode
@@ -78,16 +195,17 @@ impl State {
             self.pane = None;
             return;
         }
-        if let Some(Pane::Video(line)) = &mut self.pane {
-            let selected = files.iter().map(|file| file.id);
-            let selected = selected.filter(|file| self.selected.contains(file));
-            let selected: Vec<FileId> = selected.collect();
+        let tracks = self.tracks_in_pane(files);
+        let Some(pane) = &mut self.pane else {
+            return;
+        };
+        if pane.scope.kind == TrackKind::Video {
             if let workbench::Message::DetectCrop(_) = message {
-                let press = video::detect_crops(files, &selected);
+                let press = video::detect_crops(files, tracks);
                 self.undo.note_detect(press);
                 return;
             }
-            video::edit(files, &selected, line, start, message);
+            video::edit(files, &tracks, &mut pane.line, start, message);
             return;
         }
 
@@ -99,21 +217,16 @@ impl State {
             }
             workbench::Message::SyncSwitch(_, on) => {
                 // the fields start afresh
-                if let Some(Pane::Row(_, drafts)) = &mut self.pane {
-                    *drafts = SyncDrafts::default();
-                }
+                pane.drafts = SyncDrafts::default();
                 RowEdit::Sync(SyncEdit::switched(on))
             }
             workbench::Message::SyncDraft(_, field, typed) => {
-                let Some(Pane::Row(_, drafts)) = &mut self.pane else {
-                    return;
-                };
                 // a keystroke the field cannot hold leaves it as it was
                 if !field.accepts(&typed) {
                     return;
                 }
                 let set = SyncEdit::typed(field, &typed);
-                drafts.set(field, typed);
+                pane.drafts.set(field, typed);
                 let Some(set) = set else {
                     return;
                 };
@@ -121,8 +234,18 @@ impl State {
             }
             _ => return,
         };
-        if let Some(row) = self.row_in_pane(files) {
-            self.edit_row(files, row, edit);
+        match pane.scope.row {
+            Some(_) => {
+                if let Some(row) = self.row_in_pane(files) {
+                    self.edit_row(files, row, edit);
+                }
+            }
+            None => {
+                let reach = Reach::every(pane.scope.kind, tracks);
+                let selected = self.files(files);
+                self.waiting = None;
+                edits::make(files, &selected, &reach, &edit);
+            }
         }
     }
 
@@ -152,7 +275,10 @@ impl State {
         };
         let copies: Vec<_> = copies.filter_map(copy).collect();
         if !copies.is_empty() {
-            self.pane = Some(Pane::Row(copies, SyncDrafts::default()));
+            self.pane = Some(Pane::new(Scope {
+                kind: TrackKind::Audio,
+                row: Some(copies),
+            }));
         }
     }
 }
@@ -194,8 +320,14 @@ fn count(tracks: &[(FileId, TrackRef)]) -> String {
 /// Which encodes the page of every parameter edits, and how `line`, the line
 /// that they share, stands
 pub fn line_of_videos(state: &State, files: &Files, line: &LineField) -> (String, LineStanding) {
-    let tracks = video::encodable(files, &state.files(files));
-    let of = format!("Parameters of every kept video track, {}", count(&tracks));
+    let selected = state.files(files);
+    let read = compared(files, &selected);
+    let row = (state.behind.as_ref()).and_then(|scope| scope.row(&read));
+    let subject = row.map_or("every kept video track".to_owned(), |row| {
+        row.key.to_string()
+    });
+    let tracks = video::encodable(files, state.tracks_in_pane(files));
+    let of = format!("Parameters of {subject}, {}", count(&tracks));
 
     (of, standing_of_all(line, &many(files, &tracks)))
 }
@@ -210,45 +342,43 @@ pub fn view<'a>(
     let selected = state.files(files);
     let read = compared(files, &selected);
     let pane = state.pane.as_ref()?;
-    let (kind, title, typed, tracks) = match pane {
-        Pane::Row(_, drafts) => {
-            let row = pane.row(&read)?;
-            let tracks = row.members.iter().filter_map(|(place, track)| {
-                let (file, session) = read[*place];
-                let left_out = session.edits().left_out.contains(track);
-
-                (!left_out).then_some((file, *track))
-            });
-
-            let typed = Typed {
-                line: None,
-                sync: Some(drafts),
-            };
-
-            (row.key.kind(), row.key.to_string(), typed, tracks.collect())
-        }
-        Pane::Video(line) => {
-            let tracks = video::encodable(files, &selected);
-            let title = "Every kept video track".to_owned();
-
-            let typed = Typed {
-                line: line.as_ref(),
-                sync: None,
-            };
-
-            (TrackKind::Video, title, typed, tracks)
-        }
-    };
+    let row = pane.scope.row(&read);
+    let tracks = pane.scope.tracks(row.as_ref(), &read);
     if tracks.is_empty() {
         return None;
     }
     let reached = many(files, &tracks);
 
-    let title = text(title)
-        .font(theme::font::UI_SEMIBOLD)
-        .wrapping(Wrapping::WordOrGlyph);
-    let about = column![title, dim_line(count(&tracks))].spacing(2).into();
-    let pane = processing_of_many(kind, about, &reached, typed, picks, focus).map(Message::Pane);
+    let title = row.as_ref().map(|row| {
+        let title = text(row.key.to_string());
+
+        title
+            .font(theme::font::UI_SEMIBOLD)
+            .wrapping(Wrapping::WordOrGlyph)
+    });
+    // the edits of a video row ask nothing, so they pass these by
+    let unclear = row.map_or(0, |row| row.unclear.len());
+    let unclear = (pane.scope.kind == TrackKind::Video && unclear > 0).then(|| {
+        let files = plural(unclear, "file");
+        dim_line(format!(
+            "Passes {files} by, where several tracks look like this one"
+        ))
+    });
+    let about = column![]
+        .push(title)
+        .push(dim_line(count(&tracks)))
+        .push(unclear)
+        .spacing(2);
+    let typed = Typed {
+        line: pane.line.as_ref(),
+        sync: Some(&pane.drafts),
+    };
+    let subject = Subject {
+        kind: pane.scope.kind,
+        every: pane.scope.row.is_none(),
+        about: about.into(),
+    };
+    let pane = processing_of_many(subject, &reached, typed, picks, focus).map(Message::Pane);
     // the review tells of these, and the pane stands over it
     let asked = read
         .iter()
@@ -294,8 +424,10 @@ mod tests {
         let mut state = State::default();
         let first = ids[0];
         state.select(ids);
-        let tracks = vec![(first, TrackRef::input(track))];
-        state.pane = Some(Pane::Row(tracks, SyncDrafts::default()));
+        state.open_pane(Scope {
+            kind: TrackKind::Audio,
+            row: Some(vec![(first, TrackRef::input(track))]),
+        });
         state
     }
 
@@ -338,6 +470,43 @@ mod tests {
 
         press(&mut files, &mut state, AudioEdit::Encode(false));
         assert_eq!(encodes(&files, of), [None; 4]);
+    }
+
+    #[test]
+    fn a_sync_of_every_audio_track_reaches_the_kept_ones_of_each_file() {
+        let mut files = rail(&[
+            vec![video(0), truehd(1, "en"), truehd(2, "ja")],
+            vec![truehd(1, "ja"), truehd(2, "en")],
+        ]);
+        let session = files.iter_mut().nth(1).unwrap().editable().unwrap();
+        session.edit(|context, edits| {
+            workbench::set::Tracks::of(edits, context).keep(TrackRef::input(1), false);
+        });
+        let mut state = pane_on(&files, 1);
+        state.open_pane(Scope::every(TrackKind::Audio));
+        let any = workbench::Scope::Track(TrackRef::input(0));
+        let later = "250".to_owned();
+        for message in [
+            workbench::Message::SyncSwitch(any, true),
+            workbench::Message::SyncDraft(any, workbench::SyncField::Shift, later),
+        ] {
+            state.edit_in_pane(&mut files, &EncodeStart::default(), message);
+        }
+
+        let shifts = files.iter().map(|file| {
+            let Probe::Ready(session) = &file.probe else {
+                unreachable!("a read file")
+            };
+            let spec = &session.edits().spec;
+            let shift = |track| {
+                let sync = spec.transform(TrackRef::input(track));
+                Some(sync.and_then(Intents::sync)?.shift_ms)
+            };
+            [0, 1, 2].map(shift)
+        });
+        let shifts: Vec<_> = shifts.collect();
+        let late = Some(250);
+        assert_eq!(shifts, [[None, late, late], [None, None, late]]);
     }
 
     #[test]

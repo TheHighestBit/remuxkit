@@ -272,21 +272,27 @@ fn a_heading_keeps_excludes_and_extracts_every_track_of_its_kind() {
 }
 
 #[test]
-fn enter_opens_the_pane_of_the_row_or_that_of_the_videos() {
-    for (line, kind) in [
-        (0, Some(TrackKind::Video)),
-        (1, Some(TrackKind::Video)),
-        (2, None),
-        (4, Some(TrackKind::Audio)),
-        (6, Some(TrackKind::Subtitle)),
+fn enter_opens_the_pane_of_a_row_and_on_a_heading_that_of_its_rows() {
+    let [video, audio, subtitles] = [TrackKind::Video, TrackKind::Audio, TrackKind::Subtitle];
+    // the pane of the one row of video does what one of the heading would
+    for (line, kind, is_of_row) in [
+        (0, None, false),
+        (1, Some(video), true),
+        (2, Some(audio), false),
+        (4, Some(audio), true),
+        (6, Some(subtitles), true),
     ] {
         let (window, ids) = that_differ();
         let mut window = at_line(window.app, line);
         window.press(Named::Enter);
-        assert_eq!(window.app.bulk.has_pane(), kind.is_some());
+        let scope = window.app.bulk.in_pane();
+        assert_eq!(scope.map(|scope| scope.kind), kind);
         let row = window.app.bulk.row_in_pane(&window.app.files);
-        let of_row = kind.filter(|kind| *kind != TrackKind::Video);
-        assert_eq!(row.map(|row| row.kind()), of_row);
+        assert_eq!(row.map(|row| row.kind()), kind.filter(|_| is_of_row));
+        // the pane of every audio track has no encode
+        if !is_of_row {
+            continue;
+        }
 
         let encode = |on| crate::workbench::Message::AudioEdit(AC3, AudioEdit::Encode(on));
         send(&mut window.app, bulk::Message::Pane(encode(true)));
@@ -294,7 +300,7 @@ fn enter_opens_the_pane_of_the_row_or_that_of_the_videos() {
             let spec = &session(&window.app, *id).edits().spec;
             (spec.transform(AC3).and_then(Intents::audio_encode)).is_some()
         };
-        let of_ac3 = kind == Some(TrackKind::Audio);
+        let of_ac3 = line == 4;
         let encoded: Vec<bool> = ids.iter().map(encoded).collect();
         assert_eq!(encoded, [of_ac3, of_ac3, false, false]);
     }

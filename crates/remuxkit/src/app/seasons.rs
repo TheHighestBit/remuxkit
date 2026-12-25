@@ -624,7 +624,10 @@ fn a_row_is_synced_by_what_is_typed_in_its_pane() {
     let of = [(0, 1), (1, 2), (2, 1), (2, 2)];
     send(
         &mut app,
-        bulk::Message::Processing(vec![(ids[0], TrackRef::input(1))]),
+        bulk::Message::Processing(bulk::Scope {
+            kind: TrackKind::Audio,
+            row: Some(vec![(ids[0], TrackRef::input(1))]),
+        }),
     );
 
     send(&mut app, switch(true));
@@ -683,7 +686,12 @@ fn what_is_typed_for_two_rows_is_two_edits() {
         let sync = spec.transform(TrackRef::input(track));
         sync.and_then(Intents::sync).map(|sync| sync.shift_ms)
     };
-    let row = |track| bulk::Message::Processing(vec![(ids[0], TrackRef::input(track))]);
+    let row = |track| {
+        bulk::Message::Processing(bulk::Scope {
+            kind: TrackKind::Audio,
+            row: Some(vec![(ids[0], TrackRef::input(track))]),
+        })
+    };
     for track in [1, 2] {
         send(&mut app, row(track));
         let on = workbench::Message::SyncSwitch(any, true);

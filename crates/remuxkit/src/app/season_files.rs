@@ -3,7 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
-use remuxkit_core::probe::{MediaInfo, SourceChapter, SourceChapters, Track, TrackCommon};
+use remuxkit_core::probe::{
+    MediaInfo, SourceChapter, SourceChapters, Track, TrackCommon, TrackKind,
+};
 use remuxkit_core::spec::{
     Destination, Extraction, ListedChapters, RemuxSpec, TrackRef, attachment_name,
 };
@@ -643,7 +645,10 @@ fn an_edit_that_a_webm_left_out_stays_out_in_place() {
         let probe = numbered_matroska_info(av1());
         reread(&mut app, *id, &format!("m/{at}.webm"), probe);
     }
-    send(&mut app, bulk::Message::VideoProcessing);
+    send(
+        &mut app,
+        bulk::Message::Processing(bulk::Scope::every(TrackKind::Video)),
+    );
     let area = workbench::VideoEdit::Area(workbench::ActiveAreaPick::Crop);
     let area = workbench::Message::VideoEdit(TrackRef::input(0), area);
     send(&mut app, bulk::Message::Pane(area));

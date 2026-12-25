@@ -8,10 +8,10 @@ use remuxkit_core::spec::TrackRef;
 
 use super::fields::{TITLE, Typed, language_field};
 use super::file_edits::FileEdit;
-use super::presses::{edit_files, extract_all, keep_all, video_processing};
+use super::presses::{edit_files, extract_all, keep_all, process_all};
 use super::rows::{TableRow, table_rows};
 use super::table::sessions;
-use super::{Message, State, attachments, chapters};
+use super::{Message, Scope, State, attachments, chapters};
 use crate::files::{FileEntry, FileId, Files, Session};
 use crate::workbench::{TableKey, table_key};
 
@@ -172,13 +172,15 @@ impl<'a> Drawn<'a> {
                 return row(&|row| row.key == *key).map(Line::Row);
             }
             Message::Unfold(track, _) => return with_one_of(&[*track]).map(Line::Row),
-            Message::Processing(tracks)
-            | Message::PutBack(tracks)
-            | Message::LeaveOut(tracks, _) => return with_one_of(tracks).map(Line::Row),
-            Message::EditAll(kind, _) | Message::Languages(Some(kind)) => Heading::Tracks(*kind),
-            Message::Goal(_) | Message::GoalWays(_) | Message::VideoProcessing => {
-                Heading::Tracks(TrackKind::Video)
+            Message::PutBack(tracks) | Message::LeaveOut(tracks, _) => {
+                return with_one_of(tracks).map(Line::Row);
             }
+            Message::EditAll(kind, _) | Message::Languages(Some(kind)) => Heading::Tracks(*kind),
+            Message::Processing(Scope { row: Some(of), .. }) => {
+                return with_one_of(of).map(Line::Row);
+            }
+            Message::Processing(of) => Heading::Tracks(of.kind),
+            Message::Goal(_) | Message::GoalWays(_) => Heading::Tracks(TrackKind::Video),
             Message::TitleTyped(_) | Message::NameDone(Typed::Title) => Heading::Title,
             Message::EditFiles(edit) => heading_of(edit)?,
             Message::ChooseAttachment => Heading::Attachments,
@@ -209,10 +211,7 @@ impl Drawn<'_> {
             }
             BulkKey::Table(TableKey::Flag(flag)) if row.is_kept() => row.toggle_flag(flag),
             BulkKey::Table(TableKey::Extract) => row.toggle_extract(),
-            // the video tracks have their pane together
-            BulkKey::Table(TableKey::Processing) => {
-                (row.processing()).or_else(|| video_processing(&self.files))
-            }
+            BulkKey::Table(TableKey::Processing) => row.processing(),
             BulkKey::Table(TableKey::Remove) => row.remove(),
             BulkKey::Table(_) => None,
         }
@@ -223,9 +222,7 @@ impl Drawn<'_> {
         let edit = |edit| edit_files(edit, &self.files);
         match (heading, key) {
             // VIDEO has no buttons that keep or extract all
-            (Heading::Tracks(TrackKind::Video), TableKey::Processing) => {
-                video_processing(&self.files)
-            }
+            (Heading::Tracks(kind), TableKey::Processing) => process_all(&self.rows, kind),
             (Heading::Tracks(TrackKind::Video), _) => None,
             (Heading::Tracks(kind), TableKey::Keep) => {
                 keep_all(&self.rows, kind, true).or_else(|| keep_all(&self.rows, kind, false))

@@ -1,61 +1,59 @@
-//! The pane of the video tracks of many files
+//! What the pane of video tracks does to those of many files
 
 use remuxkit_core::encoder_parameters::SavedSet;
 use remuxkit_core::plan::PlanContext;
-use remuxkit_core::probe::TrackKind;
-use remuxkit_core::spec::{ExtractRef, TrackRef, TrackSelection};
+use remuxkit_core::spec::{ExtractRef, TrackRef};
 
-use super::edits::compared;
-use crate::files::{DetectPress, Edits, FileEntry, FileId, Files, Probe};
+use crate::files::{DetectPress, Edits, FileEntry, FileId, Files, Probe, Session};
 use crate::workbench::{
     self, EncodeStart, LineField, VideoEdit, edit_rpus, edit_video, extract_metadata_of,
     extracts_metadata, line_field_of_many, takes_dolby_vision_edit, takes_encode, type_line,
     type_set,
 };
 
-/// The kept video tracks of a file that take an encode. A track that is left
-/// out is passed by
-pub fn encodable_in(edits: &Edits, context: &PlanContext) -> impl Iterator<Item = TrackRef> {
-    let video = |track: &&TrackSelection| track.kind == TrackKind::Video;
-    let kept = edits.spec.tracks.iter().filter(video);
+/// Those of `tracks` that take an encode. A bare stream takes none
+pub fn encodable(files: &Files, tracks: Vec<(FileId, TrackRef)>) -> Vec<(FileId, TrackRef)> {
+    let takes = |(file, track): &(FileId, TrackRef)| {
+        let session = files.get(*file).and_then(session);
 
-    kept.map(TrackSelection::track_ref)
-        .filter(|track| !edits.left_out.contains(track) && takes_encode(*track, context))
+        session.is_some_and(|session| takes_encode(*track, session.context()))
+    };
+
+    tracks.into_iter().filter(takes).collect()
 }
 
-/// The video tracks of `selected` that the pane encodes
-pub fn encodable(files: &Files, selected: &[FileId]) -> Vec<(FileId, TrackRef)> {
-    let compared = compared(files, selected).into_iter();
-    let tracks = compared.flat_map(|(file, session)| {
-        let tracks = encodable_in(session.edits(), session.context());
-        tracks.map(move |track| (file, track))
-    });
-
-    tracks.collect()
+fn session(file: &FileEntry) -> Option<&Session> {
+    match &file.probe {
+        Probe::Ready(session) => Some(session),
+        _ => None,
+    }
 }
 
-/// The field of the line of parameters that the video tracks of `selected`
-/// share, once `field` follows their edits
-pub fn line_of(field: Option<LineField>, files: &Files, selected: &[FileId]) -> Option<LineField> {
-    let compared = compared(files, selected);
-    let tracks = compared.iter().flat_map(|(_, session)| {
-        let edits = session.edits();
-        encodable_in(edits, session.context()).map(move |track| (edits, track))
+/// The field of the line of parameters that `tracks` share, video tracks
+/// that take an encode, once `field` follows their edits
+pub fn line_of(
+    field: Option<LineField>,
+    files: &Files,
+    tracks: &[(FileId, TrackRef)],
+) -> Option<LineField> {
+    let tracks = tracks.iter().filter_map(|(file, track)| {
+        let session = files.get(*file).and_then(session)?;
+
+        Some((session.edits(), *track))
     });
 
     line_field_of_many(field, &tracks.collect::<Vec<_>>())
 }
 
-/// Whether the video tracks of `selected` are all encoded by one line of
-/// parameters
-pub fn shares_a_line(files: &Files, selected: &[FileId]) -> bool {
-    line_of(None, files, selected).is_some_and(|line| !line.differs())
-}
-
-/// Makes `text` the line of the encode of each video track of `selected`, as
-/// typing it in the pane does. `set` is the saved set that it is
-pub fn share_line(files: &mut Files, selected: &[FileId], text: &str, set: Option<&SavedSet>) {
-    each(files, selected, |edits, _, track| {
+/// Makes `text` the line of the encode of each of `tracks`, as typing it in
+/// the pane does. `set` is the saved set that it is
+pub fn share_line(
+    files: &mut Files,
+    tracks: &[(FileId, TrackRef)],
+    text: &str,
+    set: Option<&SavedSet>,
+) {
+    each_encodable(files, tracks, |edits, _, track| {
         type_line(edits, track, text.to_owned());
         if let Some(set) = set {
             edits.note_last_set(track, set);
@@ -63,10 +61,10 @@ pub fn share_line(files: &mut Files, selected: &[FileId], text: &str, set: Optio
     });
 }
 
-/// Has the crop be detected in each video track of `selected`
-pub fn detect_crops(files: &mut Files, selected: &[FileId]) -> DetectPress {
+/// Has the crop be detected in each of `tracks`
+pub fn detect_crops(files: &mut Files, tracks: Vec<(FileId, TrackRef)>) -> DetectPress {
     let press = files.next_detect_press(true);
-    for (file, track) in encodable(files, selected) {
+    for (file, track) in encodable(files, tracks) {
         if let Some(file) = files.get_mut(file) {
             file.detect_crop(track, press);
         }
@@ -75,11 +73,11 @@ pub fn detect_crops(files: &mut Files, selected: &[FileId]) -> DetectPress {
     press
 }
 
-/// Does what a control of the pane says to the video tracks of `selected`.
+/// Does what a control of the pane says to `tracks`, which are video tracks.
 /// `line` is the field of their line of parameters
 pub fn edit(
     files: &mut Files,
-    selected: &[FileId],
+    tracks: &[(FileId, TrackRef)],
     line: &mut Option<LineField>,
     start: &EncodeStart,
     message: workbench::Message,
@@ -88,7 +86,7 @@ pub fn edit(
         workbench::Message::VideoEdit(_, edit)
             if edit.edits_rpus() || matches!(edit, VideoEdit::BakeFel(_)) =>
         {
-            each(files, selected, |edits, context, track| {
+            each(files, tracks, |edits, context, track| {
                 if !takes_dolby_vision_edit(track, edits, context, &edit) {
                     return;
                 }
@@ -109,20 +107,20 @@ pub fn edit(
                 _ => None,
             };
             if let Some(of_size) = of_size {
-                for (file, track) in encodable(files, selected) {
-                    let Some(file) = files.get_mut(file) else {
+                for (file, track) in tracks {
+                    let Some(file) = files.get_mut(*file) else {
                         continue;
                     };
-                    if of_size.is_none_or(|size| shown_size(file, track) == Some(size)) {
-                        file.set_crop_detection(track, None);
+                    if of_size.is_none_or(|size| shown_size(file, *track) == Some(size)) {
+                        file.set_crop_detection(*track, None);
                     }
                 }
             }
-            encode(files, selected, start, &edit);
+            encode(files, tracks, start, &edit);
         }
         workbench::Message::PickEncodeOn(_, pick, shown_start) => {
             let edit = VideoEdit::EncodeOn(pick, shown_start);
-            encode(files, selected, start, &edit);
+            encode(files, tracks, start, &edit);
         }
         workbench::Message::EncoderLine(_, action) => {
             let Some(field) = line.as_mut() else {
@@ -133,7 +131,7 @@ pub fn edit(
             }
 
             let mut shows = None;
-            each(files, selected, |edits, _, track| {
+            each_encodable(files, tracks, |edits, _, track| {
                 shows = shows.take().or(type_line(edits, track, field.text()));
             });
             if let Some(subject) = shows {
@@ -141,26 +139,28 @@ pub fn edit(
             }
         }
         workbench::Message::TakeSet(_, set) => {
-            each(files, selected, |edits, _, track| {
-                type_set(edits, track, &set)
+            each_encodable(files, tracks, |edits, _, track| {
+                type_set(edits, track, &set);
             });
         }
-        workbench::Message::ExtractRpu(_) => extract(files, selected, ExtractRef::Rpu),
-        workbench::Message::ExtractHdr10Plus(_) => extract(files, selected, ExtractRef::Hdr10Plus),
+        workbench::Message::ExtractRpu(_) => extract(files, tracks, ExtractRef::Rpu),
+        workbench::Message::ExtractHdr10Plus(_) => extract(files, tracks, ExtractRef::Hdr10Plus),
         _ => {}
     }
 }
 
-/// Extracts the metadata that `subject` names from each video track whose
+/// Extracts the metadata that `subject` names from each of `tracks` whose
 /// output has it. Where all of them are, none is any more
-fn extract(files: &mut Files, selected: &[FileId], subject: fn(TrackRef) -> ExtractRef) {
-    let on = compared(files, selected).iter().any(|(_, session)| {
-        let (edits, context) = (session.edits(), session.context());
-        encodable_in(edits, context)
-            .any(|track| extracts_metadata(edits, context, subject(track)) == Some(false))
+fn extract(files: &mut Files, tracks: &[(FileId, TrackRef)], subject: fn(TrackRef) -> ExtractRef) {
+    let on = tracks.iter().any(|(file, track)| {
+        let extracted = files.get(*file).and_then(session).and_then(|session| {
+            extracts_metadata(session.edits(), session.context(), subject(*track))
+        });
+
+        extracted == Some(false)
     });
 
-    each(files, selected, |edits, context, track| {
+    each(files, tracks, |edits, context, track| {
         if extracts_metadata(edits, context, subject(track)).is_some() {
             extract_metadata_of(edits, subject(track), on);
         }
@@ -169,37 +169,41 @@ fn extract(files: &mut Files, selected: &[FileId], subject: fn(TrackRef) -> Extr
 
 /// The width and height of the picture of `track`, before a crop
 fn shown_size(file: &FileEntry, track: TrackRef) -> Option<(u32, u32)> {
-    let Probe::Ready(session) = &file.probe else {
-        return None;
-    };
-    let source = session.context().sources.get(track.source)?;
+    let source = session(file)?.context().sources.get(track.source)?;
 
     Some(source.video(track.id)?.shown_size())
 }
 
-fn encode(files: &mut Files, selected: &[FileId], start: &EncodeStart, edit: &VideoEdit) {
-    each(files, selected, |edits, context, track| {
+fn encode(files: &mut Files, tracks: &[(FileId, TrackRef)], start: &EncodeStart, edit: &VideoEdit) {
+    each_encodable(files, tracks, |edits, context, track| {
         edit_video(start, edits, context, track, edit.clone());
     });
 }
 
-/// Does `edit` to each video track of `selected` that takes an encode
+/// Does `edit` to each of `tracks` that takes an encode
+fn each_encodable(
+    files: &mut Files,
+    tracks: &[(FileId, TrackRef)],
+    edit: impl FnMut(&mut Edits, &PlanContext, TrackRef),
+) {
+    let tracks = encodable(files, tracks.to_vec());
+    each(files, &tracks, edit);
+}
+
+/// Does `edit` to each of `tracks`, where those of a file stand together
 fn each(
     files: &mut Files,
-    selected: &[FileId],
+    tracks: &[(FileId, TrackRef)],
     mut edit: impl FnMut(&mut Edits, &PlanContext, TrackRef),
 ) {
-    let reached: Vec<FileId> = (compared(files, selected).into_iter())
-        .map(|(file, _)| file)
-        .collect();
-    for file in reached {
-        let Some(session) = files.get_mut(file).and_then(FileEntry::editable) else {
+    for of_file in tracks.chunk_by(|(file, _), (next, _)| file == next) {
+        let session = files.get_mut(of_file[0].0).and_then(FileEntry::editable);
+        let Some(session) = session else {
             continue;
         };
         session.edit(|context, edits| {
-            let tracks: Vec<TrackRef> = encodable_in(edits, context).collect();
-            for track in tracks {
-                edit(edits, context, track);
+            for (_, track) in of_file {
+                edit(edits, context, *track);
             }
         });
     }

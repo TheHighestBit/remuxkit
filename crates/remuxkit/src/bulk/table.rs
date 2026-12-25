@@ -5,8 +5,7 @@ use remuxkit_core::probe::TrackKind;
 use super::goal::{made_dolby_vision, video_heading};
 use super::keys::{CURSOR, Heading, Line, lines};
 use super::order;
-use super::pane::Pane;
-use super::presses::{extract_all, keep_all};
+use super::presses::{extract_all, keep_all, process_all};
 use super::rows::{TableRow, table_rows};
 use super::shown::{Drawn, heading_id};
 use super::{Message, State, languages, opened, sections};
@@ -17,7 +16,7 @@ use crate::theme::{self, Element, Section, Theme};
 use crate::widgets;
 use crate::workbench::table::{
     OptionalColumns, ROW_PAD, STRIP_PADDING, Widest, all_or_none, column_labels, extract_pair,
-    group_row, kept_count, section_heading, track_row,
+    gear_of_all, group_row, kept_count, section_heading, track_row,
 };
 use crate::workbench::{DecodeOnFacts, SIDE, TITLE_PADDING, TrackRow};
 
@@ -126,9 +125,9 @@ pub fn view<'a>(
             let focus = focus_at(line);
             let heading = match kind {
                 TrackKind::Video => {
-                    let in_pane = matches!(state.pane, Some(Pane::Video(_)));
+                    let gear = class_gear(state, &rows, kind);
 
-                    column![video_heading(&all, in_pane, focus)]
+                    column![video_heading(&all, gear, focus)]
                         .extend(made_dolby_vision(&all, decode_on, focus))
                 }
                 TrackKind::Audio | TrackKind::Subtitle => {
@@ -138,7 +137,10 @@ pub fn view<'a>(
                     let filter =
                         filter.map(|filter| languages::view(filter, &read_sessions, focus));
 
-                    column![heading(name, kind, &rows, opener, columns, focus)].extend(filter)
+                    let gear = class_gear(state, &rows, kind);
+                    let heading = heading(name, kind, &rows, opener, gear, columns, focus);
+
+                    column![heading].extend(filter)
                 }
             };
             sections.push(block(line, heading.into()));
@@ -176,6 +178,7 @@ fn heading<'a>(
     kind: TrackKind,
     rows: &[TableRow<'_>],
     opener: Element<'a, Message>,
+    gear: Option<Element<'a, Message>>,
     columns: OptionalColumns,
     focus: &Focus,
 ) -> Element<'a, Message> {
@@ -206,10 +209,24 @@ fn heading<'a>(
         Some(opener),
         false,
         Some(actions),
-        None,
+        gear,
         columns,
         cursor,
     )
+}
+
+/// The gear of every kept track of `kind`. `None` where the gears of the rows
+/// do the same
+fn class_gear<'a>(
+    state: &State,
+    rows: &[TableRow<'_>],
+    kind: TrackKind,
+) -> Option<Element<'a, Message>> {
+    let open = (state.pane.as_ref()).is_some_and(|pane| pane.edits_every(kind));
+    let mut kept = (rows.iter()).filter(|row| row.kind() == kind && row.is_kept());
+    let transformed = kept.all(|row| row.members.iter().all(|member| member.transformed));
+
+    process_all(rows, kind).map(|press| gear_of_all(kind, press, open, transformed))
 }
 
 /// The heading of a section, with its name in `ink`. It shows the cursor as

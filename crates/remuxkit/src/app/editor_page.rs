@@ -4,7 +4,7 @@ use remuxkit_core::spec::TrackRef;
 use super::keys::enter_set_name;
 use super::update::editing;
 use super::{App, Message, Page, Shown};
-use crate::bulk::{self, Before, TypedIn};
+use crate::bulk::{Before, TypedIn};
 use crate::files::{Edits, FileEntry, Probe};
 use crate::focus::Area;
 use crate::parameter_editor;
@@ -37,7 +37,7 @@ impl App {
     }
 
     /// Opens the page of every parameter for the line that the video tracks
-    /// of the selected files share
+    /// of the open pane share
     pub(super) fn open_shared_parameter_editor(&mut self) -> Task<Message> {
         let Some((id, track)) = self.bulk.sharer_of_line(&self.files) else {
             return Task::none();
@@ -48,7 +48,7 @@ impl App {
             return Task::none();
         };
 
-        self.bulk.close_pane();
+        self.bulk.leave_pane();
         self.open_page(Page::Parameters(page))
     }
 
@@ -67,9 +67,8 @@ impl App {
         };
         let together = (self.shown == Shown::Selection).then(|| {
             let selected = self.bulk.files(&self.files);
-            let before = Before::of(&self.files, &selected, false);
 
-            (selected, before)
+            Before::of(&self.files, &selected, false)
         });
         let typed = match &message {
             parameter_editor::Message::Line(_) => Some(TypedIn::Line),
@@ -111,10 +110,10 @@ impl App {
         let shown = session
             .edit(|_, edits| page.update(message, edits, held))
             .map(Message::ParameterEditor);
-        if let Some((selected, before)) = together {
+        if let Some(before) = together {
             let now = page.line().text();
             if now != line || used.is_some() {
-                bulk::share_line(&mut self.files, &selected, &now, used.as_ref());
+                (self.bulk).share_line(&mut self.files, &now, used.as_ref());
             }
             match typed {
                 Some(field) => self.bulk.undo.note_typed(&mut self.files, before, field),
@@ -158,7 +157,7 @@ impl App {
             return Task::none();
         };
         if self.shown == Shown::Selection {
-            self.bulk.open_video_pane();
+            self.bulk.reopen_pane();
             return Task::none();
         }
         let pane = Some(Scope::Track(page.track()));

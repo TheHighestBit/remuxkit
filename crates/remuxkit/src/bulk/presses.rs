@@ -7,7 +7,7 @@ use remuxkit_core::spec::{TrackFlag, TrackRef};
 use super::edits::RowEdit;
 use super::file_edits::FileEdit;
 use super::rows::{Common, Member, TableRow};
-use super::{Message, video};
+use super::{Message, Scope};
 use crate::files::{FileId, Session};
 
 impl TableRow<'_> {
@@ -73,12 +73,17 @@ impl TableRow<'_> {
         (!self.is_added() && !edited.is_empty()).then_some(Message::PutBack(edited))
     }
 
-    /// Opens the pane of the row. That of the video tracks is for them all
-    /// (`video_processing`)
+    /// Opens the pane of the row
     pub fn processing(&self) -> Option<Message> {
-        let has_own = self.kind() != TrackKind::Video;
+        let mut members = self.members.iter();
+        let takes = members.any(|member| member.shown.transformable);
 
-        has_own.then(|| Message::Processing(self.tracks().collect()))
+        takes.then(|| {
+            Message::Processing(Scope {
+                kind: self.kind(),
+                row: Some(self.tracks().collect()),
+            })
+        })
     }
 
     /// The track that holds the row open. `open` are those that hold one
@@ -116,15 +121,17 @@ pub fn extract_all(rows: &[TableRow<'_>], kind: TrackKind, extract: bool) -> Opt
     changes.then_some(Message::EditAll(kind, RowEdit::Extract(extract)))
 }
 
-/// Opens the pane of every kept video track of `files`
-pub fn video_processing(files: &[&Session]) -> Option<Message> {
-    let mut files = files.iter();
-    let encodes = files.any(|file| {
-        let mut tracks = video::encodable_in(file.edits(), file.context());
-        tracks.next().is_some()
-    });
+/// Opens the pane of every kept track of `kind`, where they are on several
+/// rows, or where a file has several on one
+pub fn process_all(rows: &[TableRow<'_>], kind: TrackKind) -> Option<Message> {
+    let kept = rows
+        .iter()
+        .filter(|row| row.kind() == kind && row.is_kept());
+    let kept: Vec<&TableRow<'_>> = kept.collect();
+    let several = kept.len() > 1 || kept.iter().any(|row| !row.unclear.is_empty());
+    let takes = kept.iter().any(|row| row.processing().is_some());
 
-    encodes.then_some(Message::VideoProcessing)
+    (several && takes).then(|| Message::Processing(Scope::every(kind)))
 }
 
 /// Makes `edit` in every one of `files`
