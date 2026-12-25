@@ -40,10 +40,13 @@ impl App {
             .style(theme::button::drop_zone(self.drag_over));
         let drop_zone = self.focus.control(Area::Rail, ADD_FILES, drop_zone);
 
+        // the open file, or the first of the selected ones, is where the
+        // rail's keys go on from
+        let ringed = self.first_shown().filter(|_| self.focus.rings(&RAIL));
         let rows = self
             .files
             .iter()
-            .map(|f| self.file_row(f))
+            .map(|f| self.file_row(f, ringed == Some(f.id)))
             .flat_map(|row| [row, widgets::hairline(|t| t.border_subtle)]);
         let list = scrollable(column(rows))
             .direction(scrollable::Direction::Vertical(
@@ -67,7 +70,8 @@ impl App {
             .into()
     }
 
-    fn file_row<'a>(&'a self, file: &'a FileEntry) -> Element<'a, Message> {
+    /// `ringed` is the row that the rail's keys are at
+    fn file_row<'a>(&'a self, file: &'a FileEntry, ringed: bool) -> Element<'a, Message> {
         let active = match self.shown {
             Shown::Selection => self.bulk.holds(file.id),
             shown => shown.file() == Some(file.id),
@@ -138,9 +142,6 @@ impl App {
             container(body).width(Fill).padding([8, 10]),
         ];
 
-        // the open file, or the first of the selected ones, is where the
-        // rail's keys go on from
-        let ringed = self.first_shown() == Some(file.id) && self.focus.rings(&RAIL);
         let row = button(body)
             .on_press(Message::RailRow(file.id))
             .width(Fill)
