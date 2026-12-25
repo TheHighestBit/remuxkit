@@ -52,9 +52,9 @@ struct Action {
     /// On the button for the whole group. It tells how many files it
     /// reaches where that can be fewer than the group has
     words: fn(usize) -> String,
-    /// On the button for one file, which has `hint` behind it on hover
-    glyph: char,
-    hint: &'static str,
+    /// The glyph on the button for one file, and what that says on hover.
+    /// `None` for what is only done to the whole group
+    one: Option<(char, &'static str)>,
     message: fn(Vec<FileId>) -> Message,
     /// The files of the group that it does something to
     takes: fn(&FileEntry) -> bool,
@@ -65,46 +65,43 @@ impl Group {
     fn actions(self) -> Vec<Action> {
         let edit_again = Action {
             words: |_| "Edit again".to_owned(),
-            glyph: theme::icon::CLOSE,
-            hint: "Edit again",
+            one: Some((theme::icon::CLOSE, "Edit again")),
             message: Message::EditAgain,
             takes: |_| true,
         };
         match self {
             Group::Running => vec![Action {
                 words: |_| "Cancel".to_owned(),
-                hint: "Cancel",
+                one: Some((theme::icon::CLOSE, "Cancel")),
                 message: Message::Cancel,
                 ..edit_again
             }],
             Group::Queued => vec![Action {
                 words: |_| "Take out of the queue".to_owned(),
-                hint: "Take out of the queue",
+                one: Some((theme::icon::CLOSE, "Take out of the queue")),
                 message: Message::Dequeue,
                 ..edit_again
             }],
             Group::Failed => vec![
                 Action {
                     words: |count| format!("Retry {count}"),
-                    glyph: theme::icon::PLAY,
-                    hint: "Retry",
+                    one: Some((theme::icon::PLAY, "Retry")),
                     message: Message::Retry,
                     takes: FileEntry::can_retry,
                 },
                 edit_again,
             ],
             Group::CheckThese | Group::Done => vec![edit_again],
+            // a batch goes to one container, so no file has a button of its own
             Group::NothingToDo => {
                 let to_mkv = Action {
                     words: |count| format!("Remux {count} to MKV"),
-                    glyph: theme::icon::PLUS,
-                    hint: "Remux to MKV",
+                    one: None,
                     message: |files| Message::RemuxUnchanged(files, true),
                     takes: |file| new_container(file) == Some(Container::Mkv),
                 };
                 let to_webm = Action {
                     words: |count| format!("Remux {count} to WebM"),
-                    hint: "Remux to WebM",
                     takes: |file| new_container(file) == Some(Container::Webm),
                     ..to_mkv
                 };
@@ -112,9 +109,8 @@ impl Group {
                 vec![to_mkv, to_webm]
             }
             Group::WillChange => vec![Action {
-                words: |count| format!("Leave out {}", plural(count, "plain remux")),
-                glyph: theme::icon::CLOSE,
-                hint: "Leave as it is",
+                words: |count| format!("Don't remux {}", plural(count, "unchanged file")),
+                one: None,
                 message: |files| Message::RemuxUnchanged(files, false),
                 takes: |file| matches!(&file.probe, Probe::Ready(session) if only_remuxed(session)),
             }],
@@ -639,11 +635,12 @@ fn file_line<'a>(placed: &Placed<'a>, focus: &Focus) -> Element<'a, Message> {
     let open = focus.control(Area::Right, Id::from(format!("review.open.{file:?}")), open);
     let actions = placed.group.actions().into_iter().enumerate();
     let act = actions.filter(|(_, action)| (action.takes)(placed.file));
-    let act = act.map(|(at, action)| {
+    let act = act.filter_map(|(at, action)| {
+        let (glyph, hint) = action.one?;
         let id = Id::from(format!("review.act.{at}.{file:?}"));
-        let act = glyph_button(action.glyph).on_press((action.message)(vec![file]));
+        let act = glyph_button(glyph).on_press((action.message)(vec![file]));
 
-        hinted(focus.control(Area::Right, id, act), action.hint)
+        Some(hinted(focus.control(Area::Right, id, act), hint))
     });
 
     row![open].extend(act).spacing(4).align_y(Center).into()
