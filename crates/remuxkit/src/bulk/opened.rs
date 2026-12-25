@@ -148,7 +148,7 @@ impl FileLine<'_> {
         }
 
         let (words, hint) = match self.ignored {
-            true => ("Stop ignoring", "Edits of the row reach this file again"),
+            true => ("Unignore", "Edits of the row reach this file again"),
             false => ("Ignore", "Edits of the row pass this file by"),
         };
         let ignore = button(text(words).size(theme::text::SMALL))
