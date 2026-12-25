@@ -6,7 +6,7 @@ use iced::widget::{Id, button, container, row, text};
 use iced::{Center, Fill, Task};
 use remuxkit_core::plan::PlanContext;
 
-use super::dialogs::{pick_attachment, pick_folder};
+use super::dialogs::{pick_attachments, pick_folder};
 use super::{App, Message, Shown};
 use crate::bulk::{self, FileEdit, RowEdit, TypedIn};
 use crate::files::{Edits, FileEntry, FileId, Probe};
@@ -243,7 +243,7 @@ impl App {
                 Task::none()
             }
             bulk::Message::ChooseFolder => self.choose_folder(),
-            bulk::Message::ChooseAttachment => self.choose_attachment(),
+            bulk::Message::ChooseAttachments => self.choose_attachments(),
             bulk::Message::Picked(files, edit) => {
                 self.dialog_open = false;
                 if let Some(edit) = edit {
@@ -378,14 +378,17 @@ impl App {
         )
     }
 
-    /// Asks for a file to attach to the files that are selected now
-    fn choose_attachment(&mut self) -> Task<Message> {
+    /// Asks for files to attach to the files that are selected now
+    fn choose_attachments(&mut self) -> Task<Message> {
         let files = bulk::reached(&self.selected_files());
 
-        self.dialog(pick_attachment, move |picked: Option<PathBuf>| {
-            let edit = picked.map(FileEdit::Attach);
-            Message::Bulk(bulk::Message::Picked(files.clone(), edit))
-        })
+        self.dialog(
+            |parent| pick_attachments(parent, "Attach files to every selected file"),
+            move |picked: Vec<PathBuf>| {
+                let edit = (!picked.is_empty()).then_some(FileEdit::Attach(picked));
+                Message::Bulk(bulk::Message::Picked(files.clone(), edit))
+            },
+        )
     }
 
     /// Does `edit` to every selected file that edits reach

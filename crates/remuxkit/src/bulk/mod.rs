@@ -93,8 +93,8 @@ pub enum Message {
     EditFiles(FileEdit),
     /// Ask for the folder that every output goes to
     ChooseFolder,
-    /// Ask for a file to attach to every file
-    ChooseAttachment,
+    /// Ask for files to attach to every file
+    ChooseAttachments,
     /// What was picked in a dialog for these files, which were selected when
     /// it opened. `None` when it was closed without a pick
     Picked(Vec<FileId>, Option<FileEdit>),
@@ -160,7 +160,7 @@ impl Message {
             | Message::Unfold(..)
             | Message::UnfoldAttachment(..)
             | Message::ChooseFolder
-            | Message::ChooseAttachment
+            | Message::ChooseAttachments
             | Message::Processing(_)
             | Message::NameTyped(..)
             | Message::LanguageTyped(_)

@@ -41,9 +41,9 @@ pub enum FileEdit {
     /// The files' own attachments
     KeepAttachments,
     ExcludeAttachments,
-    /// The file at this path is attached to every file. An image is its
+    /// The files at these paths are attached to every file. An image is its
     /// cover, in place of the one it has
-    Attach(PathBuf),
+    Attach(Vec<PathBuf>),
     /// The attached file at this path is taken out again
     Detach(PathBuf),
     /// Whether the files' own attachments are written to files beside each
@@ -109,10 +109,13 @@ impl FileEdit {
             FileEdit::ExcludeAttachments => {
                 workbench::exclude_attachments(&mut edits.spec, &mut edits.replaced_covers);
             }
-            FileEdit::Attach(path) if !is_attached(edits, path) => {
-                workbench::attach(edits, &context.sources, path.clone());
+            FileEdit::Attach(paths) => {
+                for path in paths {
+                    if !is_attached(edits, path) {
+                        workbench::attach(edits, &context.sources, path.clone());
+                    }
+                }
             }
-            FileEdit::Attach(_) => {}
             FileEdit::Detach(path) => workbench::detach(
                 &mut edits.spec,
                 &mut edits.replaced_covers,

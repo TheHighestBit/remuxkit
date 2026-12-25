@@ -179,7 +179,7 @@ impl<'a> Drawn<'a> {
             }
             Message::Processing(of) => Heading::Tracks(of.kind),
             Message::EditFiles(edit) => heading_of(edit)?,
-            Message::ChooseAttachment | Message::UnfoldAttachment(..) => Heading::Attachments,
+            Message::ChooseAttachments | Message::UnfoldAttachment(..) => Heading::Attachments,
             _ => return None,
         };
 
@@ -234,7 +234,7 @@ impl Drawn<'_> {
                 edit(FileEdit::KeepAttachments).or_else(|| edit(FileEdit::ExcludeAttachments))
             }
             (Heading::Attachments, TableKey::Extract) => edit(attachments::extraction(&self.files)),
-            (Heading::Attachments, TableKey::Add) => Some(Message::ChooseAttachment),
+            (Heading::Attachments, TableKey::Add) => Some(Message::ChooseAttachments),
             _ => None,
         }
     }

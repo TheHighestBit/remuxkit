@@ -94,8 +94,8 @@ pub fn view<'a>(
         having,
         after: Some(add_button(
             Section::Attachments,
-            Message::ChooseAttachment,
-            "Attach cover art or a font to every file",
+            Message::ChooseAttachments,
+            "Attach cover art or fonts to every file",
         )),
         actions,
         facts: facts.collect(),

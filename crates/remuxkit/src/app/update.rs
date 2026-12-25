@@ -222,9 +222,10 @@ impl App {
             Message::Workbench(workbench::Message::OpenParameterEditor(track)) => {
                 self.open_parameter_editor(track)
             }
-            Message::Workbench(workbench::Message::AddAttachment) => {
-                self.pick_for_active(pick_attachments, Message::AttachmentsPicked)
-            }
+            Message::Workbench(workbench::Message::AddAttachment) => self.pick_for_active(
+                |parent| pick_attachments(parent, "Attach files"),
+                Message::AttachmentsPicked,
+            ),
             Message::Workbench(workbench::Message::ChooseExtract(subject)) => {
                 let Some((id, current)) = self.active_file().and_then(|f| match &f.probe {
                     Probe::Ready(session) => session

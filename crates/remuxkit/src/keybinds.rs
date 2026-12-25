@@ -132,7 +132,7 @@ const SEVERAL_FILES: Group = (
     &[
         (&["→", "←"], "Open or close a row"),
         (&["tab"], "Files of an open row, or the answers under a row"),
-        (&["A"], "Attach a file to each (group row)"),
+        (&["A"], "Attach files to each (group row)"),
         (&["alt ↑", "alt ↓", "I", "N"], "Not in bulk edit"),
     ],
 );

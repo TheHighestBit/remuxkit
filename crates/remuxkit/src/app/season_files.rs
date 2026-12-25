@@ -1048,7 +1048,7 @@ fn a_file_is_attached_once_to_every_file() {
     let before = attachments(&app, &ids);
 
     let reached = ids[..4].to_vec();
-    let picked = bulk::Message::Picked(reached, Some(FileEdit::Attach(font.clone())));
+    let picked = bulk::Message::Picked(reached, Some(FileEdit::Attach(vec![font.clone()])));
     send(&mut app, picked.clone());
     let attached = [
         "a.ttf|b.ttf|c.ttf",
@@ -1063,10 +1063,25 @@ fn a_file_is_attached_once_to_every_file() {
     undo(&mut app);
     assert_eq!(attachments(&app, &ids), before);
 
-    edit(&mut app, FileEdit::Attach(font.clone()));
+    edit(&mut app, FileEdit::Attach(vec![font.clone()]));
     edit(&mut app, FileEdit::Detach(font));
     let detached = ["a.ttf|b.ttf", "cover.jpg", "d.ttf", "cover.png", "a.ttf"];
     assert_eq!(attachments(&app, &ids), detached);
+}
+
+#[test]
+fn files_picked_together_are_attached_and_taken_back_together() {
+    let (mut app, ids) = with_attachments();
+    let fonts = vec![PathBuf::from("fonts/c.ttf"), "fonts/d.ttf".into()];
+    // one of them is there already
+    edit(&mut app, FileEdit::Attach(vec![fonts[1].clone()]));
+    let before = attachments(&app, &ids);
+    assert_eq!(before[2], "d.ttf");
+
+    edit(&mut app, FileEdit::Attach(fonts));
+    assert_eq!(attachments(&app, &ids)[2], "d.ttf|c.ttf");
+    undo(&mut app);
+    assert_eq!(attachments(&app, &ids), before);
 }
 
 #[test]
@@ -1076,7 +1091,7 @@ fn an_attached_image_is_the_cover_of_every_file() {
     std::fs::write(&art, png_header(200, 300)).unwrap();
     let (mut app, ids) = with_attachments();
 
-    edit(&mut app, FileEdit::Attach(art.clone()));
+    edit(&mut app, FileEdit::Attach(vec![art.clone()]));
     let covers = [
         "a.ttf|b.ttf|cover.png",
         "cover.png",
@@ -1089,7 +1104,7 @@ fn an_attached_image_is_the_cover_of_every_file() {
     assert_eq!(attachments(&app, &ids), ATTACHED);
 
     // detached again, it leaves each file the cover that it came with
-    edit(&mut app, FileEdit::Attach(art.clone()));
+    edit(&mut app, FileEdit::Attach(vec![art.clone()]));
     edit(&mut app, FileEdit::Detach(art));
     assert_eq!(attachments(&app, &ids), ATTACHED);
 }
