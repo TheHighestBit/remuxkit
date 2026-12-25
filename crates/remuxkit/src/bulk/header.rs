@@ -15,7 +15,7 @@ use crate::files::{FileEntry, JobState, Session};
 use crate::focus::{Area, Focus};
 use crate::jobs::plural;
 use crate::theme::{self, Element, Theme};
-use crate::widgets::{Chip, hinted, mono, small_button};
+use crate::widgets::{Chip, card_button, hinted, mono};
 use crate::workbench::{MAP_GAP, SIDE, header};
 
 /// The buttons that set the titles of the files in `read`. A title belongs
@@ -24,9 +24,7 @@ fn titles<'a>(read: &[&Session], focus: &Focus) -> Vec<Element<'a, Message>> {
     let button = |words: &'static str, edit| {
         let press = edit_files(edit, read);
         let enabled = press.is_some();
-        let button = small_button(words)
-            .on_press_maybe(press)
-            .style(theme::button::secondary);
+        let button = card_button(words).on_press_maybe(press);
         let id = Id::from(format!("bulk.titles.{words}"));
 
         focus.control_if(enabled, Area::Workbench, id, button)
@@ -73,9 +71,7 @@ pub fn view<'a>(
         .size(theme::text::SMALL)
         .wrapping(Wrapping::WordOrGlyph)
         .style(theme::text::dim);
-    let undo = small_button("Undo")
-        .on_press_maybe(can_undo.then_some(Message::Undo))
-        .style(theme::button::secondary);
+    let undo = card_button("Undo").on_press_maybe(can_undo.then_some(Message::Undo));
     let undo = focus.control_if(can_undo, Area::Workbench, Id::new("bulk.undo"), undo);
     let end = row![container(names).width(Fill).align_x(Right), undo]
         .spacing(9)

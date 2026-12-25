@@ -152,18 +152,29 @@ pub fn field(theme: &Theme, status: Status) -> Style {
 
 /// The add-files card; lit while files are dragged over the window
 pub fn drop_zone(lit: bool) -> impl Fn(&Theme, Status) -> Style {
-    move |theme, status| {
-        let lit = lit || matches!(status, Status::Hovered | Status::Pressed);
-        Style {
-            background: lit.then(|| theme.accent.scale_alpha(0.08).into()),
-            text_color: if lit { theme.accent } else { theme.text_dim },
-            border: border::rounded(SURFACE_RADIUS).width(1).color(if lit {
-                theme.accent
-            } else {
-                theme.outline
-            }),
-            ..Style::default()
+    move |theme, status| match lit {
+        true => card(theme, Status::Hovered),
+        false => card(theme, status),
+    }
+}
+
+/// An outline as high as a field, in the accent under the pointer: the
+/// add-files card and what stands beside it or beside the title's box
+pub fn card(theme: &Theme, status: Status) -> Style {
+    let (background, text_color, border_color) = match status {
+        Status::Active => (None, theme.text_dim, theme.outline),
+        Status::Hovered | Status::Pressed => {
+            let tint = theme.accent.scale_alpha(0.08);
+            (Some(tint), theme.accent, theme.accent)
         }
+        Status::Disabled => (None, theme.text_faint, theme.border),
+    };
+
+    Style {
+        background: background.map(Into::into),
+        text_color,
+        border: border::rounded(SURFACE_RADIUS).width(1).color(border_color),
+        ..Style::default()
     }
 }
 

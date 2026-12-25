@@ -72,9 +72,8 @@ pub(super) fn header<'a>(
         if empty {
             let stem = name_as_title(&file.path);
             let has_stem = stem.is_some();
-            let use_file_name = widgets::small_button("Use file name")
-                .on_press_maybe(stem.map(Message::Title))
-                .style(theme::button::secondary);
+            let use_file_name =
+                widgets::card_button("Use file name").on_press_maybe(stem.map(Message::Title));
             actions.push(focus.control_if(has_stem, Area::Workbench, USE_FILE_NAME, use_file_name));
         }
     }

@@ -471,16 +471,14 @@ impl App {
             .style(theme::text::dim)
             .width(Fill);
         let all = all.map(|label| {
-            let all = widgets::small_button(label)
-                .on_press(Message::SelectAll)
-                .style(theme::button::secondary);
+            let all = widgets::card_button(label).on_press(Message::SelectAll);
             self.focus.control(Area::Rail, SELECT_ALL, all)
         });
 
         // as high with the button as without it
         let head = row![count]
             .extend(all)
-            .height(theme::CONTROL_HEIGHT)
+            .height(widgets::CARD_HEIGHT)
             .spacing(8)
             .align_y(Center);
 

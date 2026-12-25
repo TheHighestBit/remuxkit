@@ -339,6 +339,27 @@ pub fn small_button<'a, Message>(label: impl text::IntoFragment<'a>) -> Button<'
     .padding([0, 8])
 }
 
+/// Around the text of the add-files card, which is then as high as the
+/// title's box
+pub const CARD_PADDING: [f32; 2] = [9.0, 10.0];
+
+/// The height of a button with one line of text in that padding
+pub const CARD_HEIGHT: f32 = theme::text::SMALL * 1.3 + 2.0 * CARD_PADDING[0];
+
+/// A button that looks as the add-files card does, and is as high as one
+/// line of it: Bulk edit, Use file name
+pub fn card_button<'a, Message: 'a>(
+    label: impl text::IntoFragment<'a>,
+) -> Button<'a, Message, Theme> {
+    button(
+        text(label)
+            .size(theme::text::SMALL)
+            .wrapping(Wrapping::None),
+    )
+    .padding(CARD_PADDING)
+    .style(theme::button::card)
+}
+
 /// A square button at the small controls' height with `glyph` in its
 /// middle: a section's `+`, a gear
 pub fn glyph_square<'a, Message>(glyph: char) -> Button<'a, Message, Theme> {

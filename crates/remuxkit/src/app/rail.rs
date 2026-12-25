@@ -46,7 +46,7 @@ impl App {
         let drop_zone = button(container(invite).center_x(Fill))
             .on_press(Message::AddFiles)
             .width(Fill)
-            .padding([9, 10])
+            .padding(widgets::CARD_PADDING)
             .style(theme::button::drop_zone(self.drag_over));
         let drop_zone = self.focus.control(Area::Rail, ADD_FILES, drop_zone);
         let drop_zone = match TAKES_BOTH {
@@ -93,7 +93,7 @@ impl App {
             .width(FOLDERS_WIDTH)
             .height(Fill)
             .padding(0)
-            .style(theme::button::drop_zone(false));
+            .style(theme::button::card);
         let folders = widgets::hinted(folders, "Add folders");
         let folders = self.focus.control(Area::Rail, ADD_FOLDERS, folders);
 
