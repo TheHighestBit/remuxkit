@@ -349,6 +349,17 @@ impl State {
         true
     }
 
+    /// Closes the open pane once no track is left that it edits. The answer
+    /// is whether it did
+    pub fn close_empty_pane(&mut self, files: &Files) -> bool {
+        let empty = self.pane.is_some() && self.tracks_in_pane(files).is_empty();
+        if empty {
+            self.close_pane();
+        }
+
+        empty
+    }
+
     /// Closes the open pane. What one of its controls said, and what waits
     /// for an answer, goes with it
     fn close_pane(&mut self) {

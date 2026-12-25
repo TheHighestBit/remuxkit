@@ -370,6 +370,7 @@ impl App {
         let task = self.handle(message);
         self.bulk.settle_waiting(&self.files);
         self.bulk.settle_in_place(&mut self.files);
+        let task = Task::batch([task, self.close_empty_pane()]);
         self.sync_saved_set_names();
         self.sync_starting_line();
         self.bulk.follow_line(&self.files);

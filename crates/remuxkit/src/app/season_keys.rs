@@ -364,6 +364,50 @@ fn the_focus_goes_back_to_the_row_as_its_pane_closes() {
 }
 
 #[test]
+fn a_pane_closes_once_nothing_is_left_that_it_edits() {
+    for take_away in [
+        bulk::Message::EditAll(TrackKind::Video, RowEdit::Keep(false)),
+        bulk::Message::Apply,
+    ] {
+        let (mut window, ids) = that_differ();
+        press(&mut window.app, ids[0], 0, RowEdit::Name("Film".to_owned()));
+        let every = bulk::Scope::every(TrackKind::Video);
+        send(&mut window.app, bulk::Message::Processing(every));
+        let walk = window.stops();
+        let _ = window.app.update(Message::EnterProcessing(walk));
+        assert_eq!(window.app.focus.area, Area::Right);
+
+        send(&mut window.app, take_away);
+        assert!(!window.app.bulk.has_pane());
+        assert!(window.app.focus.on_table());
+    }
+}
+
+#[test]
+fn the_table_takes_the_keys_when_the_view_changes() {
+    let (mut window, ids) = episodes();
+    let elsewhere = |at: &'static str, area| Focus {
+        at: Id::new(at),
+        area,
+        place: 0,
+        ..Focus::table(Seen::Placed)
+    };
+    window.app.focus = elsewhere("the name of a file", Area::Right);
+    send(&mut window.app, bulk::Message::Open(ids[1]));
+    assert_eq!(window.app.shown, Shown::File(ids[1]));
+    assert_eq!(window.app.focus, Focus::table(Seen::Placed));
+
+    window.app.focus = elsewhere("back to the files", Area::Workbench);
+    let _ = window.app.update(Message::BackToSelection);
+    assert_eq!(window.app.focus, Focus::table(Seen::Placed));
+
+    // the list of files goes on where it was pressed
+    window.app.focus = elsewhere("focus.rail", Area::Rail);
+    let _ = window.app.update(Message::Select(ids[0]));
+    assert_eq!(window.app.focus.area, Area::Rail);
+}
+
+#[test]
 fn the_arrows_to_the_sides_open_and_close_the_row() {
     let (mut window, ids) = episodes();
     let file = bulk::file_stop(ids[0], AC3);

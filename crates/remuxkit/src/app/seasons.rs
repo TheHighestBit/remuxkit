@@ -343,6 +343,72 @@ fn an_order_that_held_in_each_half_of_a_season_is_asked_about_for_the_whole() {
 }
 
 #[test]
+fn undo_gives_up_what_is_typed_or_waits_before_it_takes_an_edit_back() {
+    let (mut app, ids) = by_order(2);
+    press(&mut app, ids[0], 0, RowEdit::Name("Film".to_owned()));
+    let film = |app: &App| session(app, ids[1]).edits().spec.tracks[0].name.clone();
+    let named = film(&app);
+
+    let row = row_of(&app, ids[0], TrackRef::input(1));
+    send(&mut app, bulk::Message::EditName(row.clone()));
+    send(&mut app, bulk::Message::NameTyped(row, "F".to_owned()));
+    send(&mut app, bulk::Message::Undo);
+    assert!(!app.bulk.waits());
+    press(&mut app, ids[0], 2, EXCLUDE);
+    assert!(app.bulk.waits());
+    send(&mut app, bulk::Message::Undo);
+    assert!(!app.bulk.waits());
+    assert_eq!(film(&app), named);
+    assert_eq!(kept(&app, ids[1]), [0, 1, 2]);
+
+    send(&mut app, bulk::Message::Undo);
+    assert_ne!(film(&app), named);
+}
+
+#[test]
+fn what_is_typed_and_taken_away_again_leaves_nothing_to_undo() {
+    let (mut app, ids) = season(&vec![vec![video(0), audio(1)]; 2]);
+    let any = Scope::Track(TrackRef::input(0));
+    press(&mut app, ids[0], 1, RowEdit::Name("Main".to_owned()));
+    let row = bulk::Scope {
+        kind: TrackKind::Audio,
+        row: Some(vec![(ids[0], TrackRef::input(1))]),
+    };
+    send(&mut app, bulk::Message::Processing(row));
+    let on = workbench::Message::SyncSwitch(any, true);
+    send(&mut app, bulk::Message::Pane(on));
+    for typed in ["5", "50", "5", "0"] {
+        let typed = workbench::Message::SyncDraft(any, SyncField::Shift, typed.to_owned());
+        send(&mut app, bulk::Message::Pane(typed));
+    }
+
+    // the switch is the last edit that changed something
+    let synced = |app: &App| {
+        let spec = &session(app, ids[0]).edits().spec;
+        let sync = spec.transform(TrackRef::input(1));
+        sync.and_then(Intents::sync).is_some()
+    };
+    assert!(synced(&app));
+    send(&mut app, bulk::Message::Undo);
+    assert!(!synced(&app));
+}
+
+#[test]
+fn a_look_at_a_file_alone_leaves_undo_as_it_was() {
+    let (mut app, ids) = season(&vec![vec![video(0), audio(1)]; 2]);
+    press(&mut app, ids[0], 1, EXCLUDE);
+    let _ = app.update(Message::Select(ids[0]));
+    let video = TrackRef::input(0);
+    for look in [Some(Scope::Track(video)), None] {
+        let look = workbench::Message::Processing(look);
+        let _ = app.update(Message::Workbench(look));
+    }
+    let _ = app.update(Message::BackToSelection);
+    send(&mut app, bulk::Message::Undo);
+    assert_eq!(kept(&app, ids[1]), [0, 1]);
+}
+
+#[test]
 fn a_name_that_is_typed_takes_the_place_of_an_edit_that_waits() {
     let (mut app, ids) = by_order(2);
     press(&mut app, ids[0], 2, EXCLUDE);

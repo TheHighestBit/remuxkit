@@ -10,7 +10,7 @@ use super::dialogs::{pick_attachment, pick_folder};
 use super::{App, Message, Shown};
 use crate::bulk::{self, FileEdit, RowEdit, TypedIn};
 use crate::files::{Edits, FileEntry, FileId, Probe};
-use crate::focus::Area;
+use crate::focus::{Area, QUEUE, RAIL};
 use crate::theme::{self, Element};
 use crate::widgets;
 use crate::workbench::{self, SIDE, TableKey};
@@ -73,7 +73,28 @@ impl App {
         let selected = self.bulk.files(&self.files);
         bulk::settle(&mut self.files, &selected);
 
-        self.close_page()
+        Task::batch([self.close_page(), self.focus_new_view()])
+    }
+
+    /// Gives the focus to the table of the view that takes the place of
+    /// another one, as the control that was pressed for it goes. The lists of
+    /// files keep it
+    pub(super) fn focus_new_view(&mut self) -> Task<Message> {
+        if self.focus.holds(&RAIL) || self.focus.holds(&QUEUE) {
+            return Task::none();
+        }
+
+        self.focus_table(self.focus.seen)
+    }
+
+    /// Closes the pane of the selected files once nothing is left that it
+    /// edits, and gives its focus to the table
+    pub(super) fn close_empty_pane(&mut self) -> Task<Message> {
+        if !self.bulk.close_empty_pane(&self.files) || self.focus.area != Area::Right {
+            return Task::none();
+        }
+
+        self.focus_table(self.focus.seen)
     }
 
     /// A message of the panes of the selected files
@@ -89,6 +110,10 @@ impl App {
                 return Task::none();
             }
             _ => {}
+        }
+        // it is newer than the last edit that was made
+        if matches!(message, bulk::Message::Undo) && self.bulk.give_up_unmade() {
+            return self.leave_field();
         }
         let types = matches!(
             message,

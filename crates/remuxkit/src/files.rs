@@ -606,6 +606,21 @@ impl EditableSession<'_> {
 }
 
 impl EditableSession<'_> {
+    /// Does `edit`, which may only be a look around in the file. One that
+    /// leaves the edits as they were is none, and the file keeps its revision
+    pub fn edit_or_look<R>(self, edit: impl FnOnce(&mut PlanContext, &mut Edits) -> R) -> R {
+        let before = self.session.snapshot(false);
+        let EditableSession { session, report } = self;
+        let editable = EditableSession {
+            session: &mut *session,
+            report,
+        };
+        let result = editable.edit(edit);
+        session.changed_since(&before);
+
+        result
+    }
+
     /// Puts the file back as it was, its revision too
     pub fn restore(self, before: Snapshot) {
         let EditableSession { session, report } = self;

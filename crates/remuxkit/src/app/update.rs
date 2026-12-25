@@ -123,10 +123,15 @@ impl App {
                 // what was typed for many files is older than what is typed
                 // in this one
                 self.end_name(false);
+                let from_many = self.shown == Shown::Selection;
                 self.shown = Shown::File(id);
                 self.bulk.start_ranges_at(id);
                 let closed = self.close_page();
-                Task::batch([closed, self.load_covers(id)])
+                let focused = match from_many {
+                    true => self.focus_new_view(),
+                    false => Task::none(),
+                };
+                Task::batch([closed, focused, self.load_covers(id)])
             }
             Message::Remove(id) => {
                 let running = self
@@ -507,8 +512,10 @@ impl App {
 
                 let kept = self.keep_pick(&message);
                 let edited = match editing(&mut self.files, self.shown.file()) {
+                    // after a look around, the last edit of many files can
+                    // still be taken back
                     Some(session) => session
-                        .edit(|context, edits| {
+                        .edit_or_look(|context, edits| {
                             workbench::update(&mut self.workbench, edits, context, message)
                         })
                         .map(Message::Workbench),

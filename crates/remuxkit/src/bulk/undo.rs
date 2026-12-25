@@ -80,10 +80,7 @@ impl Edit {
             answers: before.answers,
         };
         for (file, before) in before.files {
-            let Some(entry) = files.get_mut(file).filter(|file| file.job.is_none()) else {
-                continue;
-            };
-            if let Probe::Ready(session) = &mut entry.probe
+            if let Some(session) = session_mut(files, file)
                 && session.changed_since(&before)
             {
                 edit.files.push((file, before));
@@ -110,6 +107,14 @@ fn session(files: &Files, file: FileId) -> Option<&Session> {
     let file = files.get(file)?;
     match &file.probe {
         Probe::Ready(session) if file.job.is_none() => Some(session),
+        _ => None,
+    }
+}
+
+fn session_mut(files: &mut Files, file: FileId) -> Option<&mut Session> {
+    let file = files.get_mut(file).filter(|file| file.job.is_none())?;
+    match &mut file.probe {
+        Probe::Ready(session) => Some(session),
         _ => None,
     }
 }
@@ -189,6 +194,20 @@ impl Undo {
                     last.after.push(after);
                 }
             }
+        }
+
+        // what was typed can end where it began
+        let noted = std::mem::take(&mut last.files).into_iter();
+        let noted = noted.zip(std::mem::take(&mut last.after));
+        for ((file, before), after) in noted {
+            let session = session_mut(files, file);
+            if session.is_none_or(|session| session.changed_since(&before)) {
+                last.files.push((file, before));
+                last.after.push(after);
+            }
+        }
+        if last.files.is_empty() {
+            self.edits.pop();
         }
     }
 

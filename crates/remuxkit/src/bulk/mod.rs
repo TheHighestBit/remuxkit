@@ -410,6 +410,14 @@ impl State {
         Before::of(files, selected, sources, self.ordered.len())
     }
 
+    /// Gives up the name that is being typed, or the edit that waits for
+    /// whether the order holds. The answer is whether there was one
+    pub fn give_up_unmade(&mut self) -> bool {
+        let typed = self.drop_name();
+
+        self.waiting.take().is_some() || typed
+    }
+
     /// Takes the last edit back, and what was said of the order since
     pub fn take_back(&mut self, files: &mut Files) {
         let selected = self.files(files);
