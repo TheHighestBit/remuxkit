@@ -259,7 +259,7 @@ impl Differing {
             let set = shown.flags.iter().filter(|(_, set)| *set);
             facts.extend(set.map(|(flag, _)| flag.to_string()));
         }
-        facts.push(shown.format.clone());
+        facts.push(shown.format());
         facts.extend(shown.size.map(format_size));
         if self.extracted {
             let is = member.extracted == Some(true);

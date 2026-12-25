@@ -161,8 +161,8 @@ pub struct TrackRow<'a> {
     /// The title `↺` restores while the spec renames the track. It is the
     /// title the `Keep` edit keeps
     pub reset: Option<String>,
-    /// The format of the stream: codec · geometry · rate
-    pub format: String,
+    /// The facts of the stream's format: its codec, its geometry, its rate
+    pub facts: Vec<String>,
     pub size: Option<u64>,
     /// Capability chips like "HDR10" and "Atmos"
     pub chips: Vec<Chip>,
@@ -214,10 +214,15 @@ impl TrackRow<'_> {
         widgets::lead_width(widths)
     }
 
+    /// What FORMAT shows: `HEVC · 3840×2160 · 10-bit`
+    pub fn format(&self) -> String {
+        self.facts.join(" · ")
+    }
+
     /// How wide FORMAT must be to show this row's format whole. The pixel
     /// over keeps the last glyph from the cell's clip
     pub(super) fn format_width(&self) -> f32 {
-        widgets::mono_width(&self.format).ceil() + 1.0
+        widgets::mono_width(&self.format()).ceil() + 1.0
     }
 }
 
@@ -358,7 +363,7 @@ fn common_row<'a>(
     TrackRow {
         title,
         reset,
-        format: facts.join(" · "),
+        facts,
         language: Some(language),
         flags,
         ..TrackRow::default()
@@ -373,13 +378,14 @@ pub(super) fn track_row<'a>(
     columns: OptionalColumns,
 ) -> Element<'a, RowPress> {
     let compact = columns.compact;
+    let format = r.format();
     let TrackRow {
         id,
         kind,
         kept,
         title,
         reset,
-        format,
+        facts: _,
         size,
         chips,
         source,
@@ -894,9 +900,9 @@ mod tests {
         };
 
         let encoded = video_row(&source, &container, None, Some(&encode));
-        assert_eq!(encoded.format, "HEVC · 3840×1608 · crf 18");
+        assert_eq!(encoded.format(), "HEVC · 3840×1608 · crf 18");
         let kept = video_row(&source, &container, None, None);
-        assert!(kept.format.starts_with("HEVC · 3840×2160"));
+        assert!(kept.format().starts_with("HEVC · 3840×2160"));
     }
 
     #[test]
@@ -914,7 +920,7 @@ mod tests {
         };
 
         let row = derived_row(&source, None, Some(encode));
-        assert_eq!(row.format, "AC-3 · 5.1 · 640 kbps");
+        assert_eq!(row.format(), "AC-3 · 5.1 · 640 kbps");
         assert_eq!(row.title, None);
         assert!(row.flags.contains(&(TrackFlag::Default, false)));
 
@@ -923,7 +929,10 @@ mod tests {
             bitrate_kbps: None,
             downmix: None,
         };
-        assert_eq!(derived_row(&source, None, Some(flac)).format, "FLAC · 7.1");
+        assert_eq!(
+            derived_row(&source, None, Some(flac)).format(),
+            "FLAC · 7.1"
+        );
         assert!(
             audio_row(&source, None)
                 .flags

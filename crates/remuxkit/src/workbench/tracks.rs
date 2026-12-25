@@ -179,7 +179,7 @@ pub(super) fn row_of<'a>(
         (Track::Subtitle(s), _) => subtitle_row(s, selection),
         (Track::Other { codec_type, .. }, _) => TrackRow {
             title: Some(codec_type.clone()),
-            format: "unsupported".to_owned(),
+            facts: vec!["unsupported".to_owned()],
             ..TrackRow::default()
         },
     };
@@ -240,7 +240,7 @@ pub(super) fn output_bytes(
 
 /// The column labels, outside the scrollable so they never scroll away.
 /// Each sits over its column's values as they are aligned
-pub(super) fn column_labels<'a>(columns: OptionalColumns) -> Element<'a, Message> {
+pub(super) fn column_labels<'a, M: 'a>(columns: OptionalColumns) -> Element<'a, M> {
     let label = |s: &'static str| {
         text(s)
             .size(theme::text::MICRO)
@@ -461,15 +461,15 @@ fn row_of_file<'a>(
 /// rest of a narrow row. `cursor` holds the row's id and whether the
 /// table's cursor is on the row
 #[allow(clippy::too_many_arguments)]
-pub(super) fn group_row<'a>(
-    heading: Element<'a, Message>,
-    add: Option<Element<'a, Message>>,
+pub(super) fn group_row<'a, M: 'a>(
+    heading: Element<'a, M>,
+    add: Option<Element<'a, M>>,
     probing: bool,
-    actions: Option<Element<'a, Message>>,
-    gear: Option<Element<'a, Message>>,
+    actions: Option<Element<'a, M>>,
+    gear: Option<Element<'a, M>>,
     columns: OptionalColumns,
     cursor: Option<(Id, bool)>,
-) -> Element<'a, Message> {
+) -> Element<'a, M> {
     let probing = probing.then(|| {
         let word = widgets::mono("probing…".to_owned())
             .size(theme::text::SMALL)
@@ -523,11 +523,11 @@ fn class_gear<'a>(kind: TrackKind, spec: &RemuxSpec, state: &State) -> Element<'
 }
 
 /// A section header's `+`
-pub(super) fn add_button<'a>(
+pub(super) fn add_button<'a, M: Clone + 'a>(
     section: Section,
-    message: Message,
+    message: M,
     tip: &'static str,
-) -> Element<'a, Message> {
+) -> Element<'a, M> {
     let add = widgets::glyph_square(theme::icon::PLUS)
         .on_press(message)
         .style(theme::button::add(section));
@@ -551,11 +551,11 @@ pub(super) fn kept_count(
     }
 }
 
-pub(super) fn section_heading<'a>(
+pub(super) fn section_heading<'a, M: 'a>(
     name: &str,
     count: String,
     section: Section,
-) -> Element<'a, Message> {
+) -> Element<'a, M> {
     widgets::cut_text(
         format!("{} · {count}", name.to_uppercase()),
         theme::font::UI_SEMIBOLD,
@@ -565,11 +565,11 @@ pub(super) fn section_heading<'a>(
 }
 
 /// The header's keep-all and exclude-all buttons
-pub(super) fn all_or_none<'a>(
-    keep_all: Option<Message>,
-    exclude_all: Option<Message>,
+pub(super) fn all_or_none<'a, M: Clone + 'a>(
+    keep_all: Option<M>,
+    exclude_all: Option<M>,
     columns: OptionalColumns,
-) -> Row<'a, Message, Theme> {
+) -> Row<'a, M, Theme> {
     row![
         group_button("Keep all", "Keep", "Keep all", keep_all, columns),
         group_button(
@@ -584,13 +584,13 @@ pub(super) fn all_or_none<'a>(
 }
 
 /// The extract-none and extract-all buttons after `actions`, when `shown`
-pub(super) fn extract_pair<'a>(
-    actions: Row<'a, Message, Theme>,
+pub(super) fn extract_pair<'a, M: Clone + 'a>(
+    actions: Row<'a, M, Theme>,
     shown: bool,
-    all: Option<Message>,
-    none: Option<Message>,
+    all: Option<M>,
+    none: Option<M>,
     columns: OptionalColumns,
-) -> Element<'a, Message> {
+) -> Element<'a, M> {
     if shown {
         actions
             .push(header_action("Extract none", none))
@@ -608,7 +608,7 @@ pub(super) fn extract_pair<'a>(
 }
 
 /// A text button of a group row. It takes no press without a `message`
-fn header_action<'a>(label: &'static str, message: Option<Message>) -> Button<'a, Message, Theme> {
+fn header_action<'a, M>(label: &'static str, message: Option<M>) -> Button<'a, M, Theme> {
     widgets::small_button(label)
         .on_press_maybe(message)
         .style(theme::button::secondary)
@@ -616,13 +616,13 @@ fn header_action<'a>(label: &'static str, message: Option<Message>) -> Button<'a
 
 /// A [`header_action`] that reads `short` in a table without the room for
 /// `label`, where a hint says `whole`
-pub(super) fn group_button<'a>(
+pub(super) fn group_button<'a, M: Clone + 'a>(
     label: &'static str,
     short: &'static str,
     whole: &'static str,
-    message: Option<Message>,
+    message: Option<M>,
     columns: OptionalColumns,
-) -> Element<'a, Message> {
+) -> Element<'a, M> {
     if columns.short_labels {
         widgets::hinted(header_action(short, message), whole)
     } else {
