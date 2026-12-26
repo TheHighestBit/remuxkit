@@ -441,13 +441,19 @@ fn section<'a>(
         .into()
 }
 
-/// The row `r` of the open file
+/// The row `r` of the open file. Its first chip, such as `DV P8.1` or
+/// `Atmos`, shows in a narrow table too, where the name gives way to it. No
+/// other column says what it does. Only one stays, since two would leave
+/// the name no room
 fn row_of_file<'a>(
-    r: TrackRow<'a>,
+    mut r: TrackRow<'a>,
     state: &'a State,
     columns: OptionalColumns,
 ) -> Element<'a, Message> {
     let track = r.id;
+    if let Some(first) = r.chips.first_mut() {
+        *first = first.clone().stay();
+    }
 
     track_row(r, state.of_row(track), columns).map(move |press| match track {
         Some(track) => press.on(track),
@@ -665,10 +671,93 @@ fn failed_pick<'a>(pick: &'a files::Pick, failure: &'a files::PickFailure) -> El
 
 #[cfg(test)]
 mod tests {
-    use remuxkit_core::testing::{audio, info, plan_context, subtitle, video};
+    use iced::advanced::layout::{self, Layout};
+    use iced::advanced::widget::{Id, Operation, Tree};
+    use iced::{Pixels, Rectangle, Renderer, Size};
+    use remuxkit_core::probe::SpatialAudio;
+    use remuxkit_core::testing::{audio, hdr10, info, plan_context, subtitle, video};
     use remuxkit_core::warnings::warnings;
 
     use super::*;
+
+    /// The texts of the row of `track` in a workbench `pane` wide, with the
+    /// width each is given
+    fn texts(track: &Track, pane: f32) -> Vec<(String, f32)> {
+        struct Texts(Vec<(String, f32)>);
+
+        impl Operation for Texts {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+
+            fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
+                self.0.push((text.to_owned(), bounds.width));
+            }
+        }
+
+        let row = match track {
+            Track::Video(v) => video_row(v, &Default::default(), None, None),
+            Track::Audio(a) => audio_row(a, None),
+            _ => unreachable!("a video or an audio track"),
+        };
+        let row = TrackRow {
+            id: Some(TrackRef::input(0)),
+            kept: true,
+            ..row
+        };
+        let widest = Widest {
+            name: row.name_width(),
+            format: row.format_width(),
+        };
+        let columns = OptionalColumns::new(pane, false, Some(widest));
+        let state = State::default();
+        let mut row = row_of_file(row, &state, columns);
+
+        let size = Pixels(theme::text::BODY);
+        let renderer = Renderer::Secondary(iced_tiny_skia::Renderer::new(theme::font::UI, size));
+        let mut tree = Tree::new(&row);
+        let limits = layout::Limits::new(Size::ZERO, Size::new(pane, 200.0));
+        let node = (row.as_widget_mut()).layout(&mut tree, &renderer, &limits);
+        let mut texts = Texts(Vec::new());
+        (row.as_widget_mut()).operate(&mut tree, Layout::new(&node), &renderer, &mut texts);
+
+        texts.0
+    }
+
+    /// 640 is the least the panes leave the workbench
+    #[test]
+    fn a_narrow_table_still_says_what_a_track_is_of_hdr_or_object_audio() {
+        let name = "A name too long for the column of a narrow table";
+        let sound = |spatial| {
+            let mut track = audio(1);
+            if let Track::Audio(a) = &mut track {
+                a.common.title = Some(name.to_owned());
+                a.spatial = spatial;
+            }
+            track
+        };
+        let atmos = SpatialAudio::Atmos {
+            objects: Some(15),
+            bed: Some("LFE".to_owned()),
+        };
+        let mut picture = hdr10(0);
+        if let Track::Video(v) = &mut picture {
+            v.common.title = Some(name.to_owned());
+        }
+
+        for (track, chip) in [
+            (sound(atmos), "Atmos"),
+            (sound(SpatialAudio::DtsX), "DTS:X"),
+            (picture, "HDR10"),
+        ] {
+            for pane in [640.0, 900.0, 1100.0, 1600.0] {
+                let texts = texts(&track, pane);
+                let width = |of: &str| texts.iter().find(|(text, _)| text == of).map(|(_, w)| *w);
+                assert!(width(chip).is_some_and(|w| w > 0.0), "{chip} at {pane}");
+                assert!(width(name).is_some_and(|w| w > 0.0), "the name at {pane}");
+            }
+        }
+    }
 
     /// The warning is about no track, so no row shows it. AUDIO does, and
     /// no other section
