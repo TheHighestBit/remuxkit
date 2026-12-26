@@ -33,49 +33,39 @@ static LONG_VERSION: LazyLock<String> = LazyLock::new(|| {
 #[command(
     version,
     long_version = LONG_VERSION.as_str(),
-    about = "A toolkit for working with video files"
+    about = "Inspect, remux, extract and encode video files",
+    after_help = "Start with `remuxkit-cli probe FILE`. The other commands take the track ids it lists."
 )]
 enum Cli {
-    /// Inspect a media file and print its tracks
+    /// Show a file's tracks, chapters and attachments
     Probe {
-        /// The media file to inspect
+        /// The file to inspect
         path: PathBuf,
 
-        #[command(flatten)]
-        tools: ToolArgs,
-
-        /// When to color the output
-        #[arg(long, value_enum, default_value_t = ColorMode::Auto)]
+        /// Use color: auto, always or never
+        #[arg(long, value_enum, hide_possible_values = true, default_value_t = ColorMode::Auto)]
         color: ColorMode,
 
-        /// Print the probe result as JSON
+        /// Print the result as JSON
         #[arg(long)]
         json: bool,
 
-        /// After the table, print everything the probe knows of each track
+        /// Also print every detail of each track
         #[arg(long, conflicts_with = "json")]
         details: bool,
     },
 
-    /// Produce a new MKV from an existing one, or from bare streams
-    ///
-    /// Tracks are addressed by the `#N` ids shown by `probe`; an added
-    /// file's tracks carry its letter, `A0` being the first `--add`'s
-    /// track 0 and `B0` the second's. `1.1` is the first track derived
-    /// from track 1, a new track that an `--encode` makes. Attachments
-    /// have ids of their own, listed by `probe` after the tracks. Id lists
-    /// are comma-separated (`--keep 0,1,A0`); list CLI options may also be
-    /// repeated.
+    /// Write a new MKV from other files, or edit one in place
     #[command(
-        after_help = REMUX_EXAMPLES,
+        after_help = REMUX_HELP,
         group(clap::ArgGroup::new("destination").args(["output", "in_place"]).required(true))
     )]
     Remux {
-        /// The media file to remux
+        /// The file to remux: a video file or a bare stream
         path: PathBuf,
 
-        /// Where to write the new file
-        #[arg(short, long)]
+        /// The MKV to write
+        #[arg(short, long, value_name = "FILE")]
         output: Option<PathBuf>,
 
         /// Boxed to keep the subcommand enum small
@@ -85,23 +75,15 @@ enum Cli {
         #[command(flatten)]
         tools: ToolArgs,
 
-        /// When to color the output
-        #[arg(long, value_enum, default_value_t = ColorMode::Auto)]
+        /// Use color: auto, always or never
+        #[arg(long, value_enum, hide_possible_values = true, default_value_t = ColorMode::Auto)]
         color: ColorMode,
     },
 
-    /// Write tracks of a Matroska or MP4 file to files of their own
-    ///
-    /// Tracks are addressed by the `#N` ids shown by `probe`.
-    /// One named without a path is written beside the
-    /// input as `<input>[.<lang>][.forced][.sdh].<ext>`, `in.en.sdh.sup`
-    /// for an English SDH subtitle of `in.mkv`. A track whose name an
-    /// earlier track of the file would also get carries its id before the
-    /// extension, `in.en.2.aac`. Ids are given apart, not as a list.
-    #[command(after_help = EXTRACT_EXAMPLES)]
+    /// Write tracks, attachments or chapters to files of their own
+    #[command(after_help = EXTRACT_HELP)]
     Extract {
-        /// The Matroska or MP4 file to read; a bare HEVC stream or an IVF
-        /// file gives its RPUs and HDR10+ metadata, or its stream converted
+        /// The MKV or MP4 to read, or a bare HEVC or IVF stream for its HDR metadata
         path: PathBuf,
 
         #[command(flatten)]
@@ -110,99 +92,76 @@ enum Cli {
         #[command(flatten)]
         tools: ToolArgs,
 
-        /// When to color the output
-        #[arg(long, value_enum, default_value_t = ColorMode::Auto)]
+        /// Use color: auto, always or never
+        #[arg(long, value_enum, hide_possible_values = true, default_value_t = ColorMode::Auto)]
         color: ColorMode,
     },
 
-    /// List what this machine decodes and encodes on
-    ///
-    /// Each GPU is tried with a short clip of each codec remuxkit supports on
-    /// it. A codec it refuses is listed dimmed, with the reason. `--decode-on` takes `cpu`, or any
-    /// part of one listed GPU's name. `--encode-gpu` takes an encoder and any
-    /// part of a listed GPU's name.
+    /// List the GPUs and encoders this machine can use
     Devices {
-        #[command(flatten)]
-        tools: ToolArgs,
-
-        /// When to color the output
-        #[arg(long, value_enum, default_value_t = ColorMode::Auto)]
+        /// Use color: auto, always or never
+        #[arg(long, value_enum, hide_possible_values = true, default_value_t = ColorMode::Auto)]
         color: ColorMode,
     },
 
-    /// List the parameters an encoder takes in `--encoder-params`
-    ///
-    /// Each parameter comes with what its value may be, its default and
-    /// what it does. A parameter that a line cannot set is listed with the
-    /// reason.
-    #[command(after_help = PARAMETERS_EXAMPLES)]
+    /// List the parameters `--encoder-params` takes
+    #[command(after_help = PARAMETERS_HELP)]
     Parameters {
-        /// The codec the encoder writes: `hevc` or `av1`
+        /// hevc or av1
         #[arg(value_parser = parse_video_codec)]
         codec: VideoCodec,
 
-        /// Keep the parameters whose name or description holds this text
+        /// Only list parameters that mention this text
         text: Option<String>,
 
-        /// The encoder whose parameters to list: `cpu`, `nvenc`, `amf`,
-        /// `vulkan`, `vaapi`, `qsv` or `videotoolbox`. `cpu` is x265 for
-        /// HEVC and SVT-AV1 for AV1
+        /// cpu, nvenc, amf, vulkan, vaapi, qsv or videotoolbox
         #[arg(long, value_parser = parse_encoder_name, default_value = "cpu", value_name = "ENCODER")]
         encoder: VideoEncoder,
 
-        /// Print the parameters as JSON
+        /// Print the result as JSON
         #[arg(long)]
         json: bool,
 
-        /// When to color the output
-        #[arg(long, value_enum, default_value_t = ColorMode::Auto)]
+        /// Use color: auto, always or never
+        #[arg(long, value_enum, hide_possible_values = true, default_value_t = ColorMode::Auto)]
         color: ColorMode,
     },
 
-    /// List the saved sets of encoder parameters, save one or remove one
-    ///
-    /// A saved set is a line of an encoder's parameters under a name. A
-    /// track's `--encoder-set` gives it to an encode. Each encoder has its
-    /// own sets. They are kept in `encoder-sets.json`, in remuxkit's folder
-    /// among your settings or in the folder that the environment variable
-    /// `REMUXKIT_CONFIG_DIR` names.
-    #[command(after_help = ENCODER_SETS_EXAMPLES)]
+    /// List, save or remove named sets of encoder parameters
+    #[command(after_help = ENCODER_SETS_HELP)]
     EncoderSets {
         #[command(subcommand)]
         action: Option<SetsAction>,
 
-        /// When to color the output
-        #[arg(long, value_enum, default_value_t = ColorMode::Auto, global = true)]
+        /// Use color: auto, always or never
+        #[arg(long, value_enum, hide_possible_values = true, default_value_t = ColorMode::Auto, global = true)]
         color: ColorMode,
     },
 
-    /// Print remuxkit's licence and the notices of what its binaries link
-    /// and embed
+    /// Print the licences of remuxkit and what it includes
     Licences,
 }
 
 #[derive(clap::Subcommand)]
 enum SetsAction {
-    /// Save a line of parameters as a set of its encoder
+    /// Save a set
     Save {
-        /// The name to save the set under
+        /// A name for the set
         name: String,
 
-        /// The codec the encoder writes: `hevc` or `av1`
+        /// hevc or av1
         #[arg(value_parser = parse_video_codec)]
         codec: VideoCodec,
 
-        /// The parameters as one argument, in quotes. They are written
-        /// as `--encoder-params` takes them after its `ID:`
+        /// The parameters in quotes, as `--encoder-params` takes them
         #[arg(allow_hyphen_values = true)]
         line: String,
 
-        /// The encoder the set is for: `cpu`, `nvenc`, `amf`, `vulkan`,
-        /// `vaapi`, `qsv` or `videotoolbox`
+        /// cpu, nvenc, amf, vulkan, vaapi, qsv or videotoolbox
         #[arg(long, value_parser = parse_encoder_name, default_value = "cpu", value_name = "ENCODER")]
         encoder: VideoEncoder,
 
-        /// Save over the encoder's set of that name
+        /// Replace the set if it exists
         #[arg(long)]
         replace: bool,
     },
@@ -212,11 +171,11 @@ enum SetsAction {
         /// The set's name
         name: String,
 
-        /// The codec of the set's encoder: `hevc` or `av1`
+        /// hevc or av1
         #[arg(value_parser = parse_video_codec)]
         codec: VideoCodec,
 
-        /// The encoder the set is for
+        /// The set's encoder
         #[arg(long, value_parser = parse_encoder_name, default_value = "cpu", value_name = "ENCODER")]
         encoder: VideoEncoder,
     },
@@ -224,21 +183,14 @@ enum SetsAction {
 
 /// What decodes a video track, and the GPU each GPU encoder runs on
 #[derive(clap::Args)]
+// ends the heading of the CLI options before these
+#[command(next_help_heading = None::<&'static str>)]
 struct ToolArgs {
-    /// What decodes a track for a measurement, an encode or a bake: `cpu`,
-    /// or any part of a GPU's name. The `devices` command lists the GPUs, and
-    /// shows what decodes each codec by default. A GPU named here that
-    /// cannot decode a track stops the job before it starts. HDR10+ is
-    /// measured on a discrete GPU or Apple's, else on the CPU. With `cpu`
-    /// the CPU measures too. On macOS VideoToolbox picks the GPU, so the
-    /// value can only be `cpu`
+    /// Decode on cpu, or on a GPU by part of its name; see `devices`
     #[arg(long, value_name = "cpu|NAME", value_parser = parse_decode_on)]
     decode_on: Option<DecodeOn>,
 
-    /// The GPU a GPU encoder runs on, as `ENCODER:NAME`: `--encode-gpu
-    /// nvenc:3090`. Any part of one GPU's name picks that GPU. The `devices`
-    /// command lists the encoders and the names, and marks the default. Not
-    /// supported on macOS, where VideoToolbox picks the GPU (repeatable)
+    /// Encode on a GPU by part of its name, e.g. nvenc:3090
     #[arg(long, value_name = "ENCODER:NAME", value_parser = parse_encode_gpu)]
     encode_gpu: Vec<(VideoEncoder, String)>,
 }
@@ -255,237 +207,317 @@ impl ToolArgs {
 
         tools
     }
-
-    /// The tools, once each one starts. A spinner shows while they are
-    /// checked, since the check starts the tools in turn, and lists the
-    /// GPUs when one is named
-    async fn verified(self) -> anyhow::Result<Tools> {
-        let tools = self.resolve();
-        let checking = progress::spinner("Checking the tools…");
-        tools.verify().await?;
-        checking.finish_and_clear();
-
-        Ok(tools)
-    }
 }
+
+/// `tools`, once each one starts. A spinner shows while they are checked,
+/// since the check starts the tools in turn, and lists the GPUs when one
+/// is named
+async fn verified(tools: Tools) -> anyhow::Result<Tools> {
+    let checking = progress::spinner("Checking the tools…");
+    tools.verify().await?;
+    checking.finish_and_clear();
+
+    Ok(tools)
+}
+
+// The headings `remux --help` groups its CLI options under
+const TRACKS: &str = "Tracks";
+const TRACK_FLAGS: &str = "Track flags";
+const CONTAINER: &str = "Title, chapters and attachments";
+const EXTRACTION: &str = "Also write to separate files";
+
+const SYNC_HELP: &str = "\
+Shift audio or subtitles by milliseconds, e.g. 3:-500;
+a STRETCH of 25/23.976 fits 25 fps subtitles to 23.976 fps video";
 
 /// The remux edits, mapped onto a `RemuxSpec` by the remux command
 #[derive(clap::Args)]
 struct RemuxOpts {
-    /// Borrow every track of another file, after the input's (repeatable);
-    /// its tracks are `A0`, `A1`… for the first `--add`, `B0`… for the second
-    #[arg(long, value_name = "FILE", conflicts_with = "in_place")]
-    add: Vec<PathBuf>,
-
-    /// Comma-separated track ids to keep, in output order (default: all
-    /// tracks, source order, added files last); e.g. `--keep 0,1,4,A0`
-    #[arg(long, value_delimiter = ',', value_name = "IDS")]
-    keep: Option<Vec<TrackRef>>,
-
-    /// Comma-separated ids to make the default of their class; the flag
-    /// is cleared on the other kept tracks of the same class
-    #[arg(long, value_delimiter = ',', value_name = "IDS")]
-    default: Vec<TrackRef>,
-
-    /// Comma-separated ids to clear the default flag on
-    #[arg(long, value_delimiter = ',', value_name = "IDS")]
-    no_default: Vec<TrackRef>,
-
-    /// Comma-separated ids to set the forced-display flag on
-    #[arg(long, value_delimiter = ',', value_name = "IDS")]
-    forced: Vec<TrackRef>,
-
-    /// Comma-separated ids to clear the forced-display flag on
-    #[arg(long, value_delimiter = ',', value_name = "IDS")]
-    no_forced: Vec<TrackRef>,
-
-    /// Comma-separated ids to set the SDH (hearing impaired) flag on
-    #[arg(
-        long,
-        visible_alias = "hearing-impaired",
-        value_delimiter = ',',
-        value_name = "IDS"
-    )]
-    sdh: Vec<TrackRef>,
-
-    /// Comma-separated ids to clear the SDH (hearing impaired) flag on
-    #[arg(
-        long,
-        visible_alias = "no-hearing-impaired",
-        value_delimiter = ',',
-        value_name = "IDS"
-    )]
-    no_sdh: Vec<TrackRef>,
-
-    /// Comma-separated ids to set the visual impaired flag on
-    #[arg(long, value_delimiter = ',', value_name = "IDS")]
-    visual_impaired: Vec<TrackRef>,
-
-    /// Comma-separated ids to clear the visual impaired flag on
-    #[arg(long, value_delimiter = ',', value_name = "IDS")]
-    no_visual_impaired: Vec<TrackRef>,
-
-    /// Comma-separated ids to set the commentary flag on
-    #[arg(long, value_delimiter = ',', value_name = "IDS")]
-    commentary: Vec<TrackRef>,
-
-    /// Comma-separated ids to clear the commentary flag on
-    #[arg(long, value_delimiter = ',', value_name = "IDS")]
-    no_commentary: Vec<TrackRef>,
-
-    /// Comma-separated ids to set the original flag on
-    #[arg(long, value_delimiter = ',', value_name = "IDS")]
-    original: Vec<TrackRef>,
-
-    /// Comma-separated ids to clear the original flag on
-    #[arg(long, value_delimiter = ',', value_name = "IDS")]
-    no_original: Vec<TrackRef>,
-
-    /// Comma-separated ids to set the text descriptions flag on
-    #[arg(long, value_delimiter = ',', value_name = "IDS")]
-    text_descriptions: Vec<TrackRef>,
-
-    /// Comma-separated ids to clear the text descriptions flag on
-    #[arg(long, value_delimiter = ',', value_name = "IDS")]
-    no_text_descriptions: Vec<TrackRef>,
-
-    /// Set a track's language, e.g. `--language 1:en`, or `A0:en` for an
-    /// added file's track (repeatable)
-    #[arg(long = "language", value_parser = parse_ref_value, value_name = "ID:LANG")]
-    languages: Vec<(TrackRef, String)>,
-
-    /// Rename a track, e.g. `--name "1:Main Audio"` or `--name A0:English`;
-    /// an empty name (`--name 1:`) removes it (repeatable)
-    #[arg(long = "name", value_parser = parse_ref_value, value_name = "ID:NAME")]
-    names: Vec<(TrackRef, String)>,
-
-    /// Set the container title; an empty string removes it
-    #[arg(long)]
-    title: Option<String>,
-
-    /// Drop all chapters
-    #[arg(long, conflicts_with = "chapters")]
-    no_chapters: bool,
-
-    /// Take the output's chapters from a chapter file, in place of the
-    /// input's: Matroska chapter XML, or a text of `CHAPTER01=00:00:00.000`
-    /// and `CHAPTER01NAME=A name` lines
-    #[arg(long, value_name = "FILE")]
-    chapters: Option<PathBuf>,
-
-    /// Write a chapter every so many minutes from the start, in place of
-    /// the input's chapters, named `Chapter 01`, `Chapter 02` and so on
-    #[arg(
-        long,
-        value_name = "MINUTES",
-        conflicts_with_all = ["no_chapters", "chapters"]
-    )]
-    generate_chapters: Option<NonZeroU32>,
-
-    /// Give the chapters new names: `numbered` names them `Chapter 01`,
-    /// `Chapter 02` and so on, and `none` takes their names away. The
-    /// chapters are the input's, or those of `--generate-chapters`
-    #[arg(
-        long,
-        value_enum,
-        value_name = "NAMES",
-        conflicts_with_all = ["no_chapters", "chapters"]
-    )]
-    chapter_names: Option<NewChapterNames>,
-
-    /// Drop all attachments
-    #[arg(long)]
-    no_attachments: bool,
-
-    /// Comma-separated attachment ids to drop, as `probe` lists them
-    /// after the tracks; e.g. `--drop-attachment 1`
-    #[arg(
-        long = "drop-attachment",
-        value_delimiter = ',',
-        value_name = "IDS",
-        value_parser = parse_attachment_id
-    )]
-    drop_attachments: Vec<u64>,
-
-    /// Attach a file under its own name, fonts mostly (repeatable)
-    #[arg(long, value_name = "FILE")]
-    attach: Vec<PathBuf>,
-
-    /// Attach a JPEG or PNG as cover art, stored as `cover.*` or
-    /// `cover_land.*` by its orientation so players show it (repeatable)
-    #[arg(long, value_name = "FILE")]
-    cover: Vec<PathBuf>,
-
-    #[command(flatten)]
-    dolby_vision: DolbyVisionOpts,
-
-    #[command(flatten)]
-    encode: EncodeOpts,
-
-    /// Shift an audio or subtitle track by SHIFT milliseconds, negative to
-    /// start earlier. A subtitle also takes a STRETCH, which multiplies
-    /// its timestamps first, for a drift: `25/23.976` fits a 25 fps
-    /// subtitle to a 23.976 fps video (repeatable)
-    #[arg(
-        long = "sync",
-        value_parser = parse_sync,
-        value_name = "ID:SHIFT[,STRETCH]",
-        conflicts_with = "in_place"
-    )]
-    sync: Vec<(TrackRef, TrackSync)>,
-
-    /// Also write a track to a file of its own, as `ID` or `ID:PATH`; without
-    /// a path it is named after its source, beside the input (repeatable).
-    #[arg(long = "extract", value_parser = parse_extract_item, value_name = "ID[:PATH]")]
-    extract: Vec<ExtractItem>,
-
-    /// Also write an input attachment to a file of its own, as `ID` or
-    /// `ID:PATH`; without a path it keeps its own name, beside the input
-    /// (repeatable)
-    #[arg(long = "extract-attachment", value_parser = parse_attachment_item, value_name = "ID[:PATH]")]
-    extract_attachments: Vec<ExtractItem>,
-
-    /// Also write a video track's RPUs to a file, as the output carries
-    /// them, as `ID` or `ID:PATH`; without a path it is `<input>.rpu.bin`
-    /// beside the input (repeatable)
-    #[arg(long = "extract-rpu", value_parser = parse_rpu_item, value_name = "ID[:PATH]")]
-    extract_rpus: Vec<ExtractItem>,
-
-    /// Also write a video track's HDR10+ metadata to a JSON, as the output
-    /// carries it, as `ID` or `ID:PATH`; without a path it is
-    /// `<input>.hdr10plus.json` beside the input (repeatable)
-    #[arg(long = "extract-hdr10plus", value_parser = parse_hdr10plus_item, value_name = "ID[:PATH]")]
-    extract_hdr10plus: Vec<ExtractItem>,
-
-    /// Also write the chapters the output holds to a chapter file, as
-    /// `--extract-chapters` or `--extract-chapters=PATH`; without a path it
-    /// is `<input>.chapters.xml` beside the input. A path that ends in
-    /// `.xml` takes Matroska chapter XML, and any other a text of
-    /// `CHAPTER01=00:00:00.000` and `CHAPTER01NAME=A name` lines
-    #[arg(
-        long = "extract-chapters",
-        value_name = "PATH",
-        num_args = 0..=1,
-        require_equals = true
-    )]
-    extract_chapters: Option<Option<PathBuf>>,
-
-    /// Where the extractions named after their source go
-    #[arg(long, value_name = "DIR")]
-    extract_dir: Option<PathBuf>,
-
-    /// Replace the output file and any extraction that already exists
-    #[arg(long)]
-    overwrite: bool,
-
-    /// Apply the edits to the source file itself instead of writing a new
-    /// file; metadata edits only (no drops or reorders)
+    /// Edit the input itself: metadata, chapters and attachments only
     #[arg(long)]
     in_place: bool,
+
+    /// Replace files that already exist
+    #[arg(long)]
+    overwrite: bool,
 
     /// Print the plan without running it
     #[arg(long)]
     dry_run: bool,
+
+    /// Tracks to keep, in output order (default: all)
+    #[arg(long, value_delimiter = ',', value_name = "IDS", help_heading = TRACKS)]
+    keep: Option<Vec<TrackRef>>,
+
+    /// Add the tracks of another file (repeatable)
+    #[arg(long, value_name = "FILE", conflicts_with = "in_place", help_heading = TRACKS)]
+    add: Vec<PathBuf>,
+
+    /// Set the language, e.g. 1:en
+    #[arg(
+        long = "language",
+        value_parser = parse_ref_value,
+        value_name = "ID:LANG",
+        help_heading = TRACKS
+    )]
+    languages: Vec<(TrackRef, String)>,
+
+    /// Set the name, e.g. 1:Commentary; an empty one removes it
+    #[arg(
+        long = "name",
+        value_parser = parse_ref_value,
+        value_name = "ID:NAME",
+        help_heading = TRACKS
+    )]
+    names: Vec<(TrackRef, String)>,
+
+    #[arg(
+        long = "sync",
+        value_parser = parse_sync,
+        value_name = "ID:SHIFT[,STRETCH]",
+        conflicts_with = "in_place",
+        help_heading = TRACKS,
+        help = SYNC_HELP
+    )]
+    sync: Vec<(TrackRef, TrackSync)>,
+
+    /// Make a track the default, clearing the others of its kind
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "IDS",
+        help_heading = TRACK_FLAGS
+    )]
+    default: Vec<TrackRef>,
+
+    /// Clear the default flag
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "IDS",
+        help_heading = TRACK_FLAGS
+    )]
+    no_default: Vec<TrackRef>,
+
+    /// Set the forced flag
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "IDS",
+        help_heading = TRACK_FLAGS
+    )]
+    forced: Vec<TrackRef>,
+
+    /// Clear the forced flag
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "IDS",
+        help_heading = TRACK_FLAGS
+    )]
+    no_forced: Vec<TrackRef>,
+
+    /// Set the SDH flag
+    #[arg(
+        long,
+        visible_alias = "hearing-impaired",
+        value_delimiter = ',',
+        value_name = "IDS",
+        help_heading = TRACK_FLAGS
+    )]
+    sdh: Vec<TrackRef>,
+
+    /// Clear the SDH flag
+    #[arg(
+        long,
+        visible_alias = "no-hearing-impaired",
+        value_delimiter = ',',
+        value_name = "IDS",
+        help_heading = TRACK_FLAGS
+    )]
+    no_sdh: Vec<TrackRef>,
+
+    /// Set the visual impaired flag
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "IDS",
+        help_heading = TRACK_FLAGS
+    )]
+    visual_impaired: Vec<TrackRef>,
+
+    /// Clear the visual impaired flag
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "IDS",
+        help_heading = TRACK_FLAGS
+    )]
+    no_visual_impaired: Vec<TrackRef>,
+
+    /// Set the commentary flag
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "IDS",
+        help_heading = TRACK_FLAGS
+    )]
+    commentary: Vec<TrackRef>,
+
+    /// Clear the commentary flag
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "IDS",
+        help_heading = TRACK_FLAGS
+    )]
+    no_commentary: Vec<TrackRef>,
+
+    /// Set the original language flag
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "IDS",
+        help_heading = TRACK_FLAGS
+    )]
+    original: Vec<TrackRef>,
+
+    /// Clear the original language flag
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "IDS",
+        help_heading = TRACK_FLAGS
+    )]
+    no_original: Vec<TrackRef>,
+
+    /// Set the text descriptions flag
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "IDS",
+        help_heading = TRACK_FLAGS
+    )]
+    text_descriptions: Vec<TrackRef>,
+
+    /// Clear the text descriptions flag
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_name = "IDS",
+        help_heading = TRACK_FLAGS
+    )]
+    no_text_descriptions: Vec<TrackRef>,
+
+    /// Set the file's title; an empty one removes it
+    #[arg(long, help_heading = CONTAINER)]
+    title: Option<String>,
+
+    /// Replace the chapters with those of an XML or text file
+    #[arg(long, value_name = "FILE", help_heading = CONTAINER)]
+    chapters: Option<PathBuf>,
+
+    /// Replace the chapters with one every so many minutes
+    #[arg(
+        long,
+        value_name = "MINUTES",
+        conflicts_with_all = ["no_chapters", "chapters"],
+        help_heading = CONTAINER
+    )]
+    generate_chapters: Option<NonZeroU32>,
+
+    /// Rename the chapters: numbered (Chapter 01, 02, …) or none
+    #[arg(
+        long,
+        value_enum,
+        hide_possible_values = true,
+        value_name = "NAMES",
+        conflicts_with_all = ["no_chapters", "chapters"],
+        help_heading = CONTAINER
+    )]
+    chapter_names: Option<NewChapterNames>,
+
+    /// Drop the chapters
+    #[arg(long, conflicts_with = "chapters", help_heading = CONTAINER)]
+    no_chapters: bool,
+
+    /// Attach a file, such as a font (repeatable)
+    #[arg(long, value_name = "FILE", help_heading = CONTAINER)]
+    attach: Vec<PathBuf>,
+
+    /// Attach a JPEG or PNG as cover art (repeatable)
+    #[arg(long, value_name = "FILE", help_heading = CONTAINER)]
+    cover: Vec<PathBuf>,
+
+    /// Drop attachments by the ids `probe` lists
+    #[arg(
+        long = "drop-attachment",
+        value_delimiter = ',',
+        value_name = "IDS",
+        value_parser = parse_attachment_id,
+        help_heading = CONTAINER
+    )]
+    drop_attachments: Vec<u64>,
+
+    /// Drop all attachments
+    #[arg(long, help_heading = CONTAINER)]
+    no_attachments: bool,
+
+    #[command(flatten)]
+    encode: EncodeOpts,
+
+    #[command(flatten)]
+    dolby_vision: DolbyVisionOpts,
+
+    /// Write a track
+    #[arg(
+        long = "extract",
+        value_parser = parse_extract_item,
+        value_name = "ID[:PATH]",
+        help_heading = EXTRACTION
+    )]
+    extract: Vec<ExtractItem>,
+
+    /// Write an attachment
+    #[arg(
+        long = "extract-attachment",
+        value_parser = parse_attachment_item,
+        value_name = "ID[:PATH]",
+        help_heading = EXTRACTION
+    )]
+    extract_attachments: Vec<ExtractItem>,
+
+    /// Write a track's Dolby Vision RPUs
+    #[arg(
+        long = "extract-rpu",
+        value_parser = parse_rpu_item,
+        value_name = "ID[:PATH]",
+        help_heading = EXTRACTION
+    )]
+    extract_rpus: Vec<ExtractItem>,
+
+    /// Write a track's HDR10+ metadata as JSON
+    #[arg(
+        long = "extract-hdr10plus",
+        value_parser = parse_hdr10plus_item,
+        value_name = "ID[:PATH]",
+        help_heading = EXTRACTION
+    )]
+    extract_hdr10plus: Vec<ExtractItem>,
+
+    /// Write the chapters, as text if PATH does not end in .xml
+    #[arg(
+        long = "extract-chapters",
+        value_name = "PATH",
+        num_args = 0..=1,
+        require_equals = true,
+        help_heading = EXTRACTION
+    )]
+    extract_chapters: Option<Option<PathBuf>>,
+
+    /// The folder for files without a PATH (default: the input's)
+    #[arg(long, value_name = "DIR", help_heading = EXTRACTION)]
+    extract_dir: Option<PathBuf>,
 }
 
 impl RemuxOpts {
@@ -602,9 +634,7 @@ fn flag_option(flag: TrackFlag, set: bool) -> &'static str {
 /// extract command
 #[derive(clap::Args)]
 struct ExtractOpts {
-    /// Tracks to write, as `ID` or `ID:PATH`; `--kind`, `--attachment`,
-    /// `--extract-rpu`, `--extract-hdr10plus`, `--extract-chapters`,
-    /// `--encode` or a conversion CLI option may stand in for the list
+    /// Tracks to write, e.g. 1 or 1:audio.thd
     #[arg(
         value_name = "ID[:PATH]",
         value_parser = parse_extract_item,
@@ -618,31 +648,23 @@ struct ExtractOpts {
     )]
     items: Vec<ExtractItem>,
 
-    /// Every extractable track of a class, named after the input (repeatable)
-    #[arg(long, value_enum, value_name = "KIND")]
+    /// Write every video, audio or subtitle track (repeatable)
+    #[arg(long, value_enum, hide_possible_values = true, value_name = "KIND")]
     kind: Vec<Kind>,
 
-    /// Attachments to write, as `ID` or `ID:PATH`; without a path the
-    /// file keeps its own name (repeatable)
+    /// Write an attachment
     #[arg(long = "attachment", value_parser = parse_attachment_item, value_name = "ID[:PATH]")]
     attachments: Vec<ExtractItem>,
 
-    /// A video track's RPUs, as the conversion leaves them, as `ID` or
-    /// `ID:PATH`; without a path the file is `<input>.rpu.bin` (repeatable)
+    /// Write a track's Dolby Vision RPUs
     #[arg(long = "extract-rpu", value_parser = parse_rpu_item, value_name = "ID[:PATH]")]
     extract_rpus: Vec<ExtractItem>,
 
-    /// A video track's HDR10+ metadata, as the conversion leaves it, as
-    /// `ID` or `ID:PATH`; without a path the file is
-    /// `<input>.hdr10plus.json` (repeatable)
+    /// Write a track's HDR10+ metadata as JSON
     #[arg(long = "extract-hdr10plus", value_parser = parse_hdr10plus_item, value_name = "ID[:PATH]")]
     extract_hdr10plus: Vec<ExtractItem>,
 
-    /// The chapters, to a chapter file, as `--extract-chapters` or
-    /// `--extract-chapters=PATH`; without a path the file is
-    /// `<input>.chapters.xml`. A path that ends in `.xml` takes Matroska
-    /// chapter XML, and any other a text of `CHAPTER01=00:00:00.000` and
-    /// `CHAPTER01NAME=A name` lines
+    /// Write the chapters, as text if PATH does not end in .xml
     #[arg(
         long = "extract-chapters",
         value_name = "PATH",
@@ -651,20 +673,7 @@ struct ExtractOpts {
     )]
     extract_chapters: Option<Option<PathBuf>>,
 
-    /// A conversion CLI option writes the converted stream, so its track
-    /// need not be listed. When the track's metadata files carry every
-    /// option, only those files are written: the RPUs carry the Dolby Vision
-    /// options, the HDR10+ metadata the HDR10+ ones. Listing the track writes
-    /// the stream as well
-    #[command(flatten)]
-    dolby_vision: DolbyVisionOpts,
-
-    /// An `--encode` writes the encoded track, so its track need not be
-    /// listed
-    #[command(flatten)]
-    encode: EncodeOpts,
-
-    /// Where the files named after the input go (default: beside it)
+    /// The folder for files without a PATH (default: the input's)
     #[arg(long, value_name = "DIR")]
     dir: Option<PathBuf>,
 
@@ -675,6 +684,19 @@ struct ExtractOpts {
     /// Print the plan without running it
     #[arg(long)]
     dry_run: bool,
+
+    /// An `--encode` writes the encoded track, so its track need not be
+    /// listed
+    #[command(flatten)]
+    encode: EncodeOpts,
+
+    /// A conversion CLI option writes the converted stream, so its track
+    /// need not be listed. When the track's metadata files carry every
+    /// option, only those files are written: the RPUs carry the Dolby Vision
+    /// options, the HDR10+ metadata the HDR10+ ones. Listing the track writes
+    /// the stream as well
+    #[command(flatten)]
+    dolby_vision: DolbyVisionOpts,
 }
 
 /// A track or attachment and where it goes; `None` = the derived name
@@ -684,76 +706,61 @@ type ExtractItem = (ExtractRef, Option<PathBuf>);
 /// come from, the Dolby Vision target, the RPU edits, and the HDR10+ drop
 /// or replacement
 #[derive(Debug, Default, clap::Args)]
+#[command(next_help_heading = "Dolby Vision and HDR10+")]
 struct DolbyVisionOpts {
-    /// Convert a Dolby Vision track, as `ID:TARGET`. A track written as
-    /// HEVC takes `8.1` (profile 7 to 8.1, the enhancement layer dropped),
-    /// `8.1-mapped` (8.1 with the mapping kept), `mel` (FEL to MEL), `8.4`
-    /// (an HLG base layer) or `none` (Dolby Vision removed). A track written
-    /// as AV1 takes `10.1`, `10.1-mapped`, `10.4` or `none`. A target names
-    /// the profile the track comes out as, so `10.1` keeps the RPUs of a
-    /// P8.1 track. A P5 or P10.0 track converts into an RPU file alone,
-    /// written without the track. The edits below need no target; without
-    /// one the RPUs keep their profile (repeatable)
-    #[arg(long = "dolby-vision", value_parser = parse_dolby_vision, value_name = "ID:TARGET")]
+    #[arg(
+        long = "dolby-vision",
+        value_parser = parse_dolby_vision,
+        value_name = "ID:TARGET",
+        help = DOLBY_VISION_HELP
+    )]
     dolby_vision: Vec<(TrackRef, DvTargetName)>,
 
-    /// Take a track's RPUs from a file, one per frame in display order.
-    /// The track's own RPUs and enhancement layer are dropped (repeatable)
+    /// Replace the RPUs with those of a file
     #[arg(long = "dv-rpu", value_parser = parse_ref_path, value_name = "ID:PATH")]
     dv_rpu: Vec<(TrackRef, PathBuf)>,
 
-    /// Generate Dolby Vision from HDR10+ metadata, one shot per scene: the
-    /// track's own, or the JSON at PATH (repeatable)
+    /// Make Dolby Vision from the track's HDR10+ or an HDR10+ JSON
     #[arg(long = "dv-generate", value_parser = parse_optional_path, value_name = "ID[:PATH]")]
     dv_generate: Vec<(TrackRef, Option<PathBuf>)>,
 
-    /// Generate Dolby Vision from HDR10+ measured from the track's decoded
-    /// picture, one shot per measured scene. Decoding the track with ffmpeg
-    /// takes a while (repeatable)
+    /// Make Dolby Vision by measuring the picture (slow)
     #[arg(long = "dv-generate-measured", value_name = "ID")]
     dv_generate_measured: Vec<TrackRef>,
 
-    /// What gives a generated shot its peak: an HDR10+ value (`histogram`,
-    /// `histogram99`, `max-scl` or `max-scl-luminance`) or the measured
-    /// `brightest-block`. It needs `--dv-generate` or
-    /// `--dv-generate-measured` on the track. `brightest-block` needs
-    /// `--dv-generate-measured`. The default is `histogram`, and
-    /// `brightest-block` with `--dv-generate-measured` (repeatable)
-    #[arg(long = "dv-peak", value_parser = parse_peak, value_name = "ID:SOURCE")]
+    #[arg(
+        long = "dv-peak",
+        value_parser = parse_peak,
+        value_name = "ID:SOURCE",
+        help = DV_PEAK_HELP
+    )]
     dv_peak: Vec<(TrackRef, PeakSource)>,
 
-    /// Zero the active area offsets of a Dolby Vision track, for a picture
-    /// cropped to fill the frame (repeatable)
+    /// Zero the letterbox offsets, for a picture without black bars
     #[arg(long = "dv-crop", value_name = "ID")]
     dv_crop: Vec<TrackRef>,
 
-    /// Set the active area offsets of a Dolby Vision track, in pixels
-    /// (repeatable)
-    #[arg(long = "dv-active-area", value_parser = parse_active_area, value_name = "ID:LEFT,RIGHT,TOP,BOTTOM")]
+    /// Set the letterbox offsets: LEFT,RIGHT,TOP,BOTTOM in pixels
+    #[arg(long = "dv-active-area", value_parser = parse_active_area, value_name = "ID:OFFSETS")]
     dv_active_area: Vec<(TrackRef, [u16; 4])>,
 
-    /// Set the L6 fallback values of a Dolby Vision track: the mastering
-    /// display's maximum and minimum, MaxCLL and MaxFALL (repeatable)
-    #[arg(long = "dv-level6", value_parser = parse_level6, value_name = "ID:MAXDML,MINDML,MAXCLL,MAXFALL")]
+    /// Set the L6 fallback values: MAXDML,MINDML,MAXCLL,MAXFALL
+    #[arg(long = "dv-level6", value_parser = parse_level6, value_name = "ID:VALUES")]
     dv_level6: Vec<(TrackRef, Level6)>,
 
-    /// Remove the CM v4.0 metadata of a Dolby Vision track, leaving
-    /// CM v2.9 (repeatable)
+    /// Remove the CM v4.0 metadata, leaving CM v2.9
     #[arg(long = "dv-cm29", value_name = "ID")]
     dv_cm29: Vec<TrackRef>,
 
-    /// Drop the HDR10+ metadata of a video track (repeatable)
+    /// Remove the HDR10+ metadata
     #[arg(long = "drop-hdr10plus", value_name = "ID")]
     drop_hdr10plus: Vec<TrackRef>,
 
-    /// Take a video track's HDR10+ metadata from a JSON, one entry per
-    /// frame in display order. The track's own is removed (repeatable)
+    /// Replace the HDR10+ metadata with a JSON's
     #[arg(long = "hdr10plus-json", value_parser = parse_ref_path, value_name = "ID:PATH")]
     hdr10plus_json: Vec<(TrackRef, PathBuf)>,
 
-    /// Measure a video track's HDR10+ metadata from its decoded picture,
-    /// one scene per shot found in the picture. The track's own is removed.
-    /// Decoding the track with ffmpeg takes a while (repeatable)
+    /// Replace the HDR10+ metadata by measuring the picture (slow)
     #[arg(long = "measure-hdr10plus", value_name = "ID")]
     measure_hdr10plus: Vec<TrackRef>,
 }
@@ -812,78 +819,37 @@ impl DolbyVisionOpts {
 
 /// The CLI options of a track's encode
 #[derive(Debug, Default, clap::Args)]
+#[command(next_help_heading = "Encoding")]
 struct EncodeOpts {
-    /// Encode an audio track to a codec at a bitrate, or a video track to
-    /// a codec at a quality (repeatable)
-    ///
-    /// An audio track takes `ID:CODEC` or `ID:CODEC,KBPS`. The audio
-    /// codecs are `flac`, `opus`, `aac`, `eac3` and `ac3`. Every one but
-    /// `flac` needs a bitrate in kbps: `--encode 1:opus,256`. A derived id
-    /// adds the encode as a new track and leaves its source track as it
-    /// is: `--encode 1.1:ac3,640`.
-    ///
-    /// A video track takes `ID:CODEC,QUALITY` or `ID:CODEC,QUALITY,PRESET`.
-    /// The video codecs are `hevc` and `av1`. On the CPU, x265 encodes HEVC
-    /// and SVT-AV1 encodes AV1. `--encoder` picks a GPU encoder. A GPU
-    /// encoder encodes HEVC, and AV1 where `devices` lists it. QUALITY is
-    /// the encoder's own setting. It is x265's and SVT-AV1's CRF, NVENC's
-    /// CQ, AMF's and Vulkan's QP, Quick Sync's ICQ, and VideoToolbox's
-    /// quality. VA-API takes an ICQ on an Intel GPU and a QP on an AMD GPU.
-    /// SVT-AV1's CRF and NVENC's CQ for AV1 go up to 63, VideoToolbox's
-    /// quality up to 100, and every other setting up to 51. A lower number
-    /// keeps more of the picture and makes a larger file. With VideoToolbox
-    /// a higher number keeps more of the picture. The preset is one of
-    /// x265's names, an SVT-AV1 number from 0 to 13, or NVENC's `p1` to
-    /// `p7`: `--encode 0:hevc,18,slow`, `--encode 0:av1,28,6`. Without a
-    /// preset, x265 encodes at `slow`, SVT-AV1 at 4 and NVENC at `p7`.
-    /// The other GPU encoders take no preset. A video track whose
-    /// `--encoder-params` or `--encoder-set` gives the encoder its
-    /// parameters takes `ID:CODEC` alone.
-    #[arg(long = "encode", value_parser = parse_encode, value_name = "ID:CODEC[,KBPS|,QUALITY[,PRESET]]")]
+    #[arg(
+        long = "encode",
+        value_parser = parse_encode,
+        value_name = "ID:CODEC[,...]",
+        help = ENCODE_HELP
+    )]
     encode: Vec<(TrackRef, Encode)>,
 
-    /// The encoder of a video track's `--encode`, as `ID:ENCODER`: `--encode
-    /// 0:hevc,22 --encoder 0:nvenc`. The encoders are `cpu`, `nvenc`, `amf`,
-    /// `vulkan`, `vaapi`, `qsv` and `videotoolbox`. Without `--encoder` a
-    /// track encodes on the CPU. The `devices` command lists the encoders
-    /// this machine has (repeatable)
-    #[arg(long = "encoder", value_parser = parse_encoder, value_name = "ID:ENCODER")]
+    #[arg(
+        long = "encoder",
+        value_parser = parse_encoder,
+        value_name = "ID:ENCODER",
+        help = ENCODER_HELP
+    )]
     encoder: Vec<(TrackRef, VideoEncoder)>,
 
-    /// SVT-AV1's level of parallelism for a track's `--encode` to AV1 on the
-    /// CPU, as `ID:LEVEL` from 1 to 6: `--encode 0:av1,25,4 --parallelism
-    /// 0:2`. A lower level takes less memory but encodes slower. Without
-    /// `--parallelism`, SVT-AV1 picks a level from the CPU's threads
-    /// (repeatable)
+    /// SVT-AV1 parallelism, 1 to 6; lower is slower but uses less memory
     #[arg(long = "parallelism", value_parser = parse_parallelism, value_name = "ID:LEVEL")]
     parallelism: Vec<(TrackRef, u8)>,
 
-    /// Every parameter the encoder of a video track's `--encode` is given,
-    /// as `ID:LINE` (repeatable)
-    ///
-    /// The line holds the quality and the preset too. So the track's
-    /// `--encode` names the codec alone, and the track takes no
-    /// `--parallelism`: `--encode 0:hevc --encoder-params "0:--preset slower
-    /// --crf 17 --no-sao"`. x265 and SVT-AV1 take the options of their own
-    /// programs, or their parameters as `name=value` joined by colons:
-    /// `--encoder-params 0:preset=slower:crf=17:no-sao`. A GPU encoder takes
-    /// ffmpeg's options: `--encoder-params "0:-preset p7 -rc vbr -cq 22"`.
-    /// The `parameters` command lists what each encoder takes.
-    ///
-    /// remuxkit sets the picture's size, its frame rate, its colour and its
-    /// HDR metadata itself, and refuses a line that sets one of them. The
-    /// line is tried before the job starts. A line the encoder refuses, or a
-    /// parameter it would ignore, stops the job.
-    #[arg(long = "encoder-params", value_parser = parse_ref_value, value_name = "ID:LINE")]
+    #[arg(
+        long = "encoder-params",
+        value_parser = parse_ref_value,
+        value_name = "ID:LINE",
+        help = ENCODER_PARAMS_HELP
+    )]
     encoder_params: Vec<(TrackRef, String)>,
 
-    /// A saved set of parameters for the encoder of a video track's
-    /// `--encode`, as `ID:NAME` (repeatable)
-    ///
-    /// The set stands in for the line of `--encoder-params`. So the
-    /// track's `--encode` names the codec alone: `--encode 0:hevc
-    /// --encoder-set 0:film`. It is one of the sets of the track's encoder.
-    /// `encoder-sets save` saves a set, and `encoder-sets` lists them.
+    /// Use parameters saved with `encoder-sets save`
     #[arg(long = "encoder-set", value_parser = parse_ref_value, value_name = "ID:NAME")]
     encoder_set: Vec<(TrackRef, String)>,
 
@@ -892,33 +858,24 @@ struct EncodeOpts {
     #[arg(skip)]
     saved_sets: SavedSets,
 
-    /// Mix an encoded audio track down to stereo or to 5.1, as `ID:2.0`
-    /// or `ID:5.1` (repeatable)
+    /// Mix audio down to 2.0 or 5.1
     #[arg(long = "downmix", value_parser = parse_downmix, value_name = "ID:LAYOUT")]
     downmix: Vec<(TrackRef, Downmix)>,
 
-    /// Cut columns and rows off the picture of an encoded video track, in
-    /// pixels. Each number must be even. `ID:detect` finds the black bars
-    /// of the picture first, and prints the crop that cuts them off
-    /// (repeatable)
-    #[arg(long = "crop", value_parser = parse_crop, value_name = "ID:LEFT,RIGHT,TOP,BOTTOM|ID:detect")]
+    /// Crop LEFT,RIGHT,TOP,BOTTOM pixels, or detect the black bars
+    #[arg(long = "crop", value_parser = parse_crop, value_name = "ID:CROP")]
     crop: Vec<(TrackRef, Crop)>,
 
-    /// Scale the picture of an encoded video track down until it fits in
-    /// WIDTH by HEIGHT pixels. The picture keeps its shape. `1080p`
-    /// stands for 1920x1080 and `720p` for 1280x720 (repeatable)
-    #[arg(long = "scale", value_parser = parse_scale, value_name = "ID:WIDTHxHEIGHT")]
+    /// Scale down to fit 1080p, 720p or WIDTHxHEIGHT
+    #[arg(long = "scale", value_parser = parse_scale, value_name = "ID:SIZE")]
     scale: Vec<(TrackRef, ScaleToFit)>,
 
-    /// What the encode of a profile 7 FEL track starts from, as
-    /// `ID:composed` or `ID:base-layer`. `composed` bakes the picture the
-    /// two layers compose into one layer. `base-layer` encodes the base
-    /// layer alone. Without `--fel`, an encode bakes a FEL that makes the
-    /// picture brighter than its base layer. A bake of a track with HDR10+
-    /// of its own measures new HDR10+ from the composed picture.
-    /// `--drop-hdr10plus` and `--hdr10plus-json` take the place of that
-    /// measurement. Composing every frame takes a while (repeatable)
-    #[arg(long = "fel", value_parser = parse_fel, value_name = "ID:composed|ID:base-layer")]
+    #[arg(
+        long = "fel",
+        value_parser = parse_fel,
+        value_name = "ID:SOURCE",
+        help = FEL_HELP
+    )]
     fel: Vec<(TrackRef, FelUse)>,
 }
 
@@ -990,115 +947,105 @@ impl From<Kind> for TrackKind {
     }
 }
 
-const REMUX_EXAMPLES: &str = "Examples:
-  Keep video, the first audio track, and English subtitles; make that
-  audio the default:
-      remuxkit-cli remux in.mkv -o out.mkv --keep 0,1,4 --default 1
+// The help of the CLI options that need more than one line. The lines keep
+// `--help` within 100 columns, since clap wraps none of its own
+const ENCODE_HELP: &str = "\
+Audio: flac, or opus, aac, eac3 or ac3 with kbps, e.g. 1:opus,256
+Video: hevc or av1 with quality[,preset], e.g. 0:hevc,18,slow
+Lower quality numbers look better, except with videotoolbox";
 
-  Rename and re-tag a track (ids come from `remuxkit-cli probe in.mkv`):
-      remuxkit-cli remux in.mkv -o out.mkv --language 1:en --name \"1:Main Audio\"
+const ENCODER_HELP: &str = "\
+cpu (default), nvenc, amf, vulkan, vaapi, qsv or videotoolbox;
+`devices` lists the ones you have";
 
-  Retitle the file and drop its attachments:
-      remuxkit-cli remux in.mkv -o out.mkv --title \"The Green Mile (1999)\" --no-attachments
+const ENCODER_PARAMS_HELP: &str = "\
+Set the encoder's own parameters instead of quality and preset,
+e.g. \"0:--crf 17 --no-sao\"; `parameters` lists them";
 
-  Add a subtitle file, tagged English and made the default of its class:
+const FEL_HELP: &str = "\
+Encode a FEL track's composed picture, or its base-layer alone
+(default: composed where the FEL makes the picture brighter)";
+
+const DOLBY_VISION_HELP: &str = "\
+Convert to 8.1, 8.4 or mel in HEVC, or 10.1 or 10.4 in AV1;
+none removes it, 8.1-mapped and 10.1-mapped keep the mapping";
+
+const DV_PEAK_HELP: &str = "\
+Shot peaks for --dv-generate: histogram (default), histogram99,
+max-scl or max-scl-luminance; --dv-generate-measured also takes
+brightest-block, its default";
+
+const REMUX_HELP: &str = "\
+Track ids:
+  0, 1, 2   the input's tracks, as `remuxkit-cli probe` lists them
+  A0, B0    track 0 of the first and of the second --add
+  1.1       a new track that --encode makes from track 1
+IDS is a list such as 0,1,A0. Options that take an ID can be repeated.
+
+Examples:
+  Keep the video, one audio track and one subtitle:
+      remuxkit-cli remux in.mkv -o out.mkv --keep 0,1,4
+
+  Fix a track's language and name in the file itself:
+      remuxkit-cli remux in.mkv --in-place --language 1:en --name \"1:Main Audio\"
+
+  Add an English subtitle and make it the default:
       remuxkit-cli remux in.mkv -o out.mkv --add subs.srt --language A0:en --default A0
 
-  Build a container from bare streams:
-      remuxkit-cli remux video.hevc -o out.mkv --add audio.ac3 --add subs.srt
+  Delay a subtitle by half a second:
+      remuxkit-cli remux in.mkv -o out.mkv --sync 4:500
 
-  Fix metadata on the file itself, instantly and without writing a copy:
-      remuxkit-cli remux in.mkv --in-place --title \"Better Title\" --default 2
-
-  Swap the cover art the same way (attachment ids come from `probe` too):
-      remuxkit-cli remux in.mkv --in-place --drop-attachment 1 --cover art.png
-
-  Leave the commentary out of the copy but keep it as a file beside the input:
-      remuxkit-cli remux in.mkv -o out.mkv --keep 0,1,2,4 --extract 3
-
-  Rename a chapter: write the list as text, edit that file, and give it back:
-      remuxkit-cli extract in.mkv --extract-chapters=chapters.txt
-      remuxkit-cli remux in.mkv --in-place --chapters chapters.txt
-
-  Give a film without chapters one every ten minutes:
-      remuxkit-cli remux in.mkv --in-place --generate-chapters 10
-
-  Convert the Dolby Vision video from profile 7 to 8.1, which more players support:
+  Convert Dolby Vision profile 7 to 8.1, which more players support:
       remuxkit-cli remux in.mkv -o out.mkv --dolby-vision 0:8.1
 
-  Keep the Dolby Vision but zero its letterbox offsets:
-      remuxkit-cli remux in.mkv -o out.mkv --dv-crop 0
+  Add an AC-3 version of an audio track:
+      remuxkit-cli remux in.mkv -o out.mkv --encode 1.1:ac3,640
 
-  Make Dolby Vision from the video's HDR10+ metadata:
-      remuxkit-cli remux in.mkv -o out.mkv --dv-generate 0
+  Encode the video to HEVC and crop its black bars:
+      remuxkit-cli remux in.mkv -o out.mkv --encode 0:hevc,18 --crop 0:detect
 
-  Encode the first audio track to FLAC and the second to Opus at 256 kbps:
-      remuxkit-cli remux in.mkv -o out.mkv --encode 1:flac --encode 2:opus,256
+  Encode the video on an NVIDIA GPU:
+      remuxkit-cli remux in.mkv -o out.mkv --encode 0:hevc,20 --encoder 0:nvenc";
 
-  Keep the first audio track and add a named AC-3 made from it:
-      remuxkit-cli remux in.mkv -o out.mkv --encode 1.1:ac3,640 --name \"1.1:AC-3 5.1\"
+const EXTRACT_HELP: &str = "\
+IDs are the ones `remuxkit-cli probe` lists. Options that take an ID can be repeated.
+A track with an encoding or Dolby Vision option is written with it applied.
 
-  Encode the video to HEVC, cut off its black bars and scale it down to 1080p:
-      remuxkit-cli remux in.mkv -o out.mkv --encode 0:hevc,18,slow --crop 0:0,0,276,276 --scale 0:1080p
-
-  Encode the video to AV1 on Quick Sync, where `devices` lists its AV1:
-      remuxkit-cli remux in.mkv -o out.mkv --encode 0:av1,17 --encoder 0:qsv
-
-  Encode a profile 7 video with its FEL baked in, as profile 8.1:
-      remuxkit-cli remux in.mkv -o out.mkv --encode 0:hevc,18,slow --fel 0:composed --dolby-vision 0:8.1
-
-  Encode a Dolby Vision video to AV1, as profile 10.1:
-      remuxkit-cli remux in.mkv -o out.mkv --encode 0:av1,28 --dolby-vision 0:10.1
-
-  Encode the video with x265 on parameters of your own (`remuxkit-cli parameters hevc` lists them):
-      remuxkit-cli remux in.mkv -o out.mkv --encode 0:hevc --encoder-params \"0:--preset slower --crf 17 --no-sao\"";
-
-const EXTRACT_EXAMPLES: &str = "Examples:
-  Write the English SDH subtitles beside the input, as in.en.sdh.sup:
-      remuxkit-cli extract in.mkv 4
+Examples:
+  Write two tracks beside the input, named after it:
+      remuxkit-cli extract in.mkv 1 4
 
   Name the files yourself:
       remuxkit-cli extract in.mkv 1:audio.thd 4:subs.sup
 
-  Every subtitle track, into a folder:
+  Write every subtitle into a folder:
       remuxkit-cli extract in.mkv --kind subtitle --dir subs
 
-  The chapters, as in.chapters.xml beside the input:
-      remuxkit-cli extract in.mkv --extract-chapters
-
-  The video converted to Dolby Vision profile 8.1, as a bare stream beside the input:
-      remuxkit-cli extract in.mkv --dolby-vision 0:8.1
-
-  The video's RPUs converted to profile 8.1, as in.rpu.bin, without the stream:
-      remuxkit-cli extract in.mkv --dolby-vision 0:8.1 --extract-rpu 0
-
-  The first audio track as stereo AAC at 192 kbps, as in.en.aac beside the input:
+  Write an audio track as stereo AAC:
       remuxkit-cli extract in.mkv --encode 1:aac,192 --downmix 1:2.0
 
-  The video encoded to AV1, as an IVF file beside the input:
-      remuxkit-cli extract in.mkv --encode 0:av1,28";
+  Write the video's Dolby Vision RPUs:
+      remuxkit-cli extract in.mkv --extract-rpu 0";
 
-const ENCODER_SETS_EXAMPLES: &str = "Examples:
-  Save a line for x265 as the set `film`, and encode a video with it:
+const ENCODER_SETS_HELP: &str = "\
+Examples:
+  Save a set for x265, and encode with it:
       remuxkit-cli encoder-sets save film hevc \"--preset slower --crf 17 --no-sao\"
       remuxkit-cli remux in.mkv -o out.mkv --encode 0:hevc --encoder-set 0:film
 
-  Save a set for NVENC's AV1 encoder, over the one of that name:
-      remuxkit-cli encoder-sets save fast av1 \"-preset p4 -cq 30\" --encoder nvenc --replace
-
   List the sets, and remove one:
       remuxkit-cli encoder-sets
-      remuxkit-cli encoder-sets remove film hevc";
+      remuxkit-cli encoder-sets remove film hevc
 
-const PARAMETERS_EXAMPLES: &str = "Examples:
-  Every parameter of x265:
-      remuxkit-cli parameters hevc
+Sets are kept in remuxkit's settings folder, or in the one REMUXKIT_CONFIG_DIR names.";
 
-  SVT-AV1's parameters that have to do with film grain:
+const PARAMETERS_HELP: &str = "\
+Examples:
+  Find SVT-AV1's film grain parameters:
       remuxkit-cli parameters av1 grain
 
-  NVENC's HEVC parameters, as JSON:
-      remuxkit-cli parameters hevc --encoder nvenc --json";
+  Encode with parameters of your own:
+      remuxkit-cli remux in.mkv -o out.mkv --encode 0:hevc --encoder-params \"0:--crf 17 --no-sao\"";
 
 /// "cpu" or "CPU" -> Cpu, "RTX" -> Gpu("RTX"). macOS refuses a GPU's
 /// name, since VideoToolbox picks the GPU there
@@ -1638,13 +1585,12 @@ async fn run() -> anyhow::Result<()> {
     match Cli::parse() {
         Cli::Probe {
             path,
-            tools,
             color,
             json,
             details,
         } => {
             apply_color(color);
-            let tools = tools.verified().await?;
+            let tools = verified(Tools::default()).await?;
             commands::probe::run(&tools, &path, json, details).await?;
         }
         Cli::Remux {
@@ -1655,7 +1601,7 @@ async fn run() -> anyhow::Result<()> {
             color,
         } => {
             apply_color(color);
-            let tools = tools.verified().await?;
+            let tools = verified(tools.resolve()).await?;
             commands::remux::run(&tools, path, output, *opts).await?;
         }
         Cli::Extract {
@@ -1665,12 +1611,12 @@ async fn run() -> anyhow::Result<()> {
             color,
         } => {
             apply_color(color);
-            let tools = tools.verified().await?;
+            let tools = verified(tools.resolve()).await?;
             commands::extract::run(&tools, path, opts).await?;
         }
-        Cli::Devices { tools, color } => {
+        Cli::Devices { color } => {
             apply_color(color);
-            let tools = tools.verified().await?;
+            let tools = verified(Tools::default()).await?;
             commands::devices::run(&tools).await;
         }
         Cli::Parameters {
@@ -2249,6 +2195,19 @@ mod tests {
     }
 
     #[test]
+    fn only_the_commands_that_run_jobs_take_a_decoder() {
+        let takes = |args: &[&str]| {
+            let decode_on = ["--decode-on", "cpu"];
+            let args = ["remuxkit-cli"].iter().chain(args).chain(&decode_on);
+            Cli::try_parse_from(args).is_ok()
+        };
+        assert!(takes(&["remux", "in.mkv", "-o", "out.mkv"]));
+        assert!(takes(&["extract", "in.mkv", "1"]));
+        assert!(!takes(&["probe", "in.mkv"]));
+        assert!(!takes(&["devices"]));
+    }
+
+    #[test]
     fn a_later_encode_gpu_of_an_encoder_replaces_an_earlier_one() {
         if cfg!(target_os = "macos") {
             return;
@@ -2256,7 +2215,10 @@ mod tests {
 
         let args = [
             "remuxkit-cli",
-            "devices",
+            "remux",
+            "in.mkv",
+            "-o",
+            "out.mkv",
             "--encode-gpu",
             "nvenc:first",
             "--encode-gpu",
@@ -2264,7 +2226,7 @@ mod tests {
             "--encode-gpu",
             "nvenc:second",
         ];
-        let Ok(Cli::Devices { tools, .. }) = Cli::try_parse_from(args) else {
+        let Ok(Cli::Remux { tools, .. }) = Cli::try_parse_from(args) else {
             panic!("--encode-gpu parses");
         };
         let named: Vec<(VideoEncoder, String)> = tools.resolve().encode_gpus.into_iter().collect();
